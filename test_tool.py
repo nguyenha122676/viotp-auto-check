@@ -1,0 +1,391 @@
+"""Unit tests for ViOTP client, phone formatting, banner detector, and imports."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+import pytest
+
+import desktop_automation
+import main as app_main
+from viotp_client import ViOTPClient, ViOTPError, format_phone_with_zero
+
+ASSET_PATH = Path(__file__).resolve().parent / "assets" / "invalid_banner.png"
+
+
+class TestFormatPhoneWithZero:
+    def test_already_has_zero(self) -> None:
+        assert format_phone_with_zero("0987654321", "VN") == "0987654321"
+
+    def test_missing_zero_vn(self) -> None:
+        assert format_phone_with_zero("987654321", "VN") == "0987654321"
+
+    def test_country_code_84_vn(self) -> None:
+        assert format_phone_with_zero("84987654321", "VN") == "0987654321"
+
+    def test_la_number_unchanged(self) -> None:
+        assert format_phone_with_zero("2055551234", "LA") == "2055551234"
+
+
+class TestViOTPClient:
+    def _mock_response(
+        self,
+        status_code: int,
+        json_data: object,
+        headers: dict[str, str] | None = None,
+    ) -> MagicMock:
+        res = MagicMock()
+        res.status_code = status_code
+        res.ok = 200 <= status_code < 300
+        res.json.return_value = json_data
+        res.headers = headers or {}
+        res.text = str(json_data)
+        return res
+
+    def test_get_balance_and_services(self) -> None:
+        session = MagicMock()
+        session.request.side_effect = [
+            self._mock_response(200, {"balance": 186500}),
+            self._mock_response(200, [{"id": 1, "name": "Momo", "price": 350}]),
+        ]
+        client = ViOTPClient("test_token_32chars", session=session)
+
+        assert client.get_balance() == 186500
+        services = client.get_services()
+        assert services == [{"id": 1, "name": "Momo", "price": 350}]
+
+        call_kwargs = session.request.call_args_list[0].kwargs
+        assert call_kwargs["headers"]["Authorization"] == "Bearer test_token_32chars"
+
+    def test_rent_number_omits_empty_optional_fields(self) -> None:
+        session = MagicMock()
+        session.request.return_value = self._mock_response(
+            201,
+            {
+                "id": 1234122,
+                "phone": "987654321",
+                "phoneLocal": "987654321",
+                "countryIso": "VN",
+                "countryCode": "84",
+                "balance": 185300,
+            },
+        )
+        client = ViOTPClient("tok", session=session)
+        rent = client.rent_number(service_id=1, carriers=[], include_prefixes=None)
+
+        assert rent["phone_display"] == "0987654321"
+        sent_body = session.request.call_args.kwargs["json"]
+        assert sent_body == {"serviceId": 1}
+
+    def test_error_insufficient_balance(self) -> None:
+        session = MagicMock()
+        session.request.return_value = self._mock_response(
+            422,
+            {
+                "type": "https://otpvn.com/errors/insufficient_balance",
+                "title": "Unprocessable Entity",
+                "status": 422,
+                "code": "insufficient_balance",
+                "detail": "Số dư quý khách không đủ !",
+            },
+        )
+        client = ViOTPClient("tok", session=session)
+        with pytest.raises(ViOTPError) as exc_info:
+            client.rent_number(1)
+
+        assert exc_info.value.status == 422
+        assert exc_info.value.code == "insufficient_balance"
+        assert exc_info.value.retry_after is None
+
+    def test_error_waiting_limit_and_too_many_requests_retry_after(self) -> None:
+        session = MagicMock()
+        session.request.side_effect = [
+            self._mock_response(
+                429,
+                {
+                    "status": 429,
+                    "code": "waiting_limit",
+                    "detail": "Max 5 waiting rentals",
+                },
+            ),
+            self._mock_response(
+                429,
+                {
+                    "status": 429,
+                    "code": "too_many_requests",
+                    "detail": "Too fast",
+                },
+                headers={"Retry-After": "4"},
+            ),
+        ]
+        client = ViOTPClient("tok", session=session)
+
+        with pytest.raises(ViOTPError) as err1:
+            client.rent_number(1)
+        assert err1.value.code == "waiting_limit"
+
+        with pytest.raises(ViOTPError) as err2:
+            client.rent_number(1)
+        assert err2.value.code == "too_many_requests"
+        assert err2.value.retry_after == 4.0
+
+
+class TestBannerDetector:
+    def _load_asset_bgr(self) -> np.ndarray:
+        img = Image.open(ASSET_PATH).convert("RGB")
+        return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+
+    def _embed_on_canvas(
+        self, banner_bgr: np.ndarray, scale: float = 1.0
+    ) -> np.ndarray:
+        canvas = np.full((800, 1000, 3), 245, dtype=np.uint8)
+        h, w = banner_bgr.shape[:2]
+        if scale != 1.0:
+            banner_bgr = cv2.resize(
+                banner_bgr,
+                (int(round(w * scale)), int(round(h * scale))),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        bh, bw = banner_bgr.shape[:2]
+        canvas[200 : 200 + bh, 250 : 250 + bw] = banner_bgr
+        return canvas
+
+    def test_exact_banner_matches(self) -> None:
+        detector = desktop_automation.BannerDetector(ASSET_PATH)
+        screen = self._embed_on_canvas(self._load_asset_bgr(), scale=1.0)
+        res = detector.detect(screen, threshold=0.78)
+        assert res.is_invalid is True
+        assert res.score > 0.95
+
+    @pytest.mark.parametrize("scale", [0.85, 1.25])
+    def test_scaled_banner_matches(self, scale: float) -> None:
+        detector = desktop_automation.BannerDetector(ASSET_PATH)
+        screen = self._embed_on_canvas(self._load_asset_bgr(), scale=scale)
+        res = detector.detect(screen, threshold=0.78)
+        assert res.is_invalid is True
+        assert res.score >= 0.78
+
+    def test_valid_user_card_does_not_match(self) -> None:
+        detector = desktop_automation.BannerDetector(ASSET_PATH)
+        img = Image.new("RGB", (1000, 800), (248, 250, 252))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([250, 200, 650, 280], fill=(232, 248, 238), outline=(34, 197, 94), width=2)
+        draw.ellipse([270, 220, 310, 260], fill=(34, 197, 94))
+        draw.text((330, 232), "Nguyen Van A", fill=(20, 40, 30))
+        screen = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+
+        res = detector.detect(screen, threshold=0.78)
+        assert res.is_invalid is False
+        assert res.score < 0.78
+
+
+def test_smoke_imports_and_ctypes_structs() -> None:
+    assert desktop_automation.ctypes.sizeof(desktop_automation.INPUT) in (28, 40)
+    assert hasattr(app_main, "App")
+    assert hasattr(app_main, "ScreenPickerOverlay")
+
+
+class TestDecideRentErrorAction:
+    def test_insufficient_balance_waits_around_7_minutes(self) -> None:
+        err = ViOTPError(422, "insufficient_balance", "Số dư quý khách không đủ !")
+        action, wait_s, msg = app_main.decide_rent_error_action(
+            err, waiting_limit_sleep=15.0, low_balance_sleep=420.0
+        )
+        assert action == "wait"
+        assert wait_s == 420.0
+        assert "Hết tiền" in msg
+
+    def test_waiting_limit_waits(self) -> None:
+        err = ViOTPError(429, "waiting_limit", "Max 5 waiting rentals")
+        action, wait_s, msg = app_main.decide_rent_error_action(
+            err, waiting_limit_sleep=15.0, low_balance_sleep=420.0
+        )
+        assert action == "wait"
+        assert wait_s == 15.0
+        assert "waiting_limit" in msg
+
+    def test_too_many_requests_uses_retry_after_or_default(self) -> None:
+        err_with_header = ViOTPError(429, "too_many_requests", "Too fast", retry_after=8.0)
+        action, wait_s, _ = app_main.decide_rent_error_action(
+            err_with_header, waiting_limit_sleep=15.0, low_balance_sleep=420.0
+        )
+        assert action == "wait"
+        assert wait_s == 8.0
+
+        err_no_header = ViOTPError(429, "too_many_requests", "Too fast", retry_after=None)
+        action2, wait_s2, _ = app_main.decide_rent_error_action(
+            err_no_header, waiting_limit_sleep=15.0, low_balance_sleep=420.0
+        )
+        assert action2 == "wait"
+        assert wait_s2 >= 5.0
+
+    @pytest.mark.parametrize("code", ["invalid_token", "api_disabled"])
+    def test_fatal_errors_stop(self, code: str) -> None:
+        err = ViOTPError(401, code, "Unauthorized")
+        action, wait_s, msg = app_main.decide_rent_error_action(
+            err, waiting_limit_sleep=15.0, low_balance_sleep=420.0
+        )
+        assert action == "stop"
+        assert wait_s == 0.0
+        assert code in msg
+
+    @pytest.mark.parametrize("code", ["out_of_stock", "busy"])
+    def test_transient_errors_wait_5s(self, code: str) -> None:
+        err = ViOTPError(503, code, "Try again")
+        action, wait_s, _ = app_main.decide_rent_error_action(
+            err, waiting_limit_sleep=15.0, low_balance_sleep=420.0
+        )
+        assert action == "wait"
+        assert wait_s == 5.0
+
+
+class TestDryRunAndOptionalCheckClick:
+    def test_parse_test_phones_normalizes_and_splits(self) -> None:
+        raw = "0900000001, 0900000002\n987654321;  "
+        assert app_main.parse_test_phones(raw) == [
+            "0900000001",
+            "0900000002",
+            "0987654321",
+        ]
+
+    def test_paste_phone_and_check_optional_second_click(self, monkeypatch) -> None:
+        clicks: list[tuple[int, int]] = []
+        monkeypatch.setattr(desktop_automation, "click_at", lambda x, y: clicks.append((x, y)))
+        monkeypatch.setattr(desktop_automation, "send_hotkey_ctrl", lambda _vk: None)
+        monkeypatch.setattr(desktop_automation, "send_vk", lambda _vk: None)
+        monkeypatch.setattr(desktop_automation, "set_clipboard_text", lambda _txt: None)
+        monkeypatch.setattr(desktop_automation.time, "sleep", lambda _s: None)
+
+        desktop_automation.paste_phone_and_check("0900000001", (100, 200), check_pos=None)
+        assert clicks == [(100, 200)]
+
+        clicks.clear()
+        desktop_automation.paste_phone_and_check("0900000002", (100, 200), check_pos=(300, 400))
+        assert clicks == [(100, 200), (300, 400)]
+
+    def test_evaluate_test_phones_stops_on_first_valid(self) -> None:
+        seen: list[str] = []
+
+        def fake_check(phone: str):
+            seen.append(phone)
+            if phone == "0900000001":
+                return desktop_automation.DetectionResult(
+                    is_invalid=True, score=0.99, scale=1.0, match_box=(1, 2, 3, 4)
+                )
+            return desktop_automation.DetectionResult(
+                is_invalid=False, score=0.12, scale=1.0, match_box=None
+            )
+
+        found = app_main.evaluate_test_phones(
+            ["0900000001", "0900000002", "0911111111"], fake_check
+        )
+        assert found == "0900000002"
+        assert seen == ["0900000001", "0900000002"]
+
+    def test_paste_sequence_exact_order_no_backspace(self, monkeypatch) -> None:
+        events: list[tuple] = []
+        monkeypatch.setattr(
+            desktop_automation, "set_clipboard_text", lambda txt: events.append(("clip", txt))
+        )
+        monkeypatch.setattr(
+            desktop_automation, "click_at", lambda x, y: events.append(("click", x, y))
+        )
+        monkeypatch.setattr(
+            desktop_automation, "send_hotkey_ctrl", lambda vk: events.append(("ctrl", vk))
+        )
+        monkeypatch.setattr(
+            desktop_automation, "send_vk", lambda vk: events.append(("vk", vk))
+        )
+        monkeypatch.setattr(
+            desktop_automation, "type_unicode_text", lambda txt: events.append(("type", txt))
+        )
+        monkeypatch.setattr(desktop_automation.time, "sleep", lambda _s: None)
+
+        desktop_automation.paste_phone_and_check(
+            "0900000001", (100, 200), check_pos=None, use_typing=False
+        )
+        assert events == [
+            ("clip", "0900000001"),
+            ("click", 100, 200),
+            ("ctrl", desktop_automation.VK_A),
+            ("ctrl", desktop_automation.VK_V),
+        ]
+
+        events.clear()
+        desktop_automation.paste_phone_and_check(
+            "0900000002", (100, 200), check_pos=None, use_typing=True
+        )
+        assert events == [
+            ("click", 100, 200),
+            ("ctrl", desktop_automation.VK_A),
+            ("vk", desktop_automation.VK_BACK),
+            ("type", "0900000002"),
+        ]
+
+
+class TestTightRoiAndExpandRegion:
+    def test_expand_region_pads_and_clamps_to_bounds(self) -> None:
+        assert desktop_automation.expand_region(
+            (1122, 367, 1541, 440), pad=40, bounds=(0, 0, 1920, 1080)
+        ) == (1082, 327, 1581, 480)
+        assert desktop_automation.expand_region(
+            (10, 15, 200, 100), pad=40, bounds=(0, 0, 1920, 1080)
+        ) == (0, 0, 240, 140)
+        assert desktop_automation.expand_region(
+            (-1910, 10, -1500, 100), pad=40, bounds=(-1920, 0, 3840, 1080)
+        ) == (-1920, 0, -1460, 140)
+
+    def test_tight_clipped_roi_still_detects_banner(self) -> None:
+        detector = desktop_automation.BannerDetector(ASSET_PATH)
+        banner = cv2.cvtColor(
+            np.array(Image.open(ASSET_PATH).convert("RGB")), cv2.COLOR_RGB2BGR
+        )
+        bh, bw = banner.shape[:2]
+        canvas = np.full((200, 500, 3), 255, dtype=np.uint8)
+        canvas[25 : 25 + bh, 10 : 10 + bw] = banner
+        # Tight 419x73 crop clipping ~12px off the bottom of the 402x77 banner
+        crop = canvas[17:90, 0:419]
+        res = detector.detect(crop, threshold=0.78)
+        assert res.is_invalid is True
+
+    def test_exact_size_roi_matches(self) -> None:
+        detector = desktop_automation.BannerDetector(ASSET_PATH)
+        banner = cv2.cvtColor(
+            np.array(Image.open(ASSET_PATH).convert("RGB")), cv2.COLOR_RGB2BGR
+        )
+        res = detector.detect(banner, threshold=0.78)
+        assert res.is_invalid is True
+        assert res.score > 0.95
+
+
+class TestEnvTokenStorage:
+    def test_missing_env_returns_empty(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.delenv("VIOTP_API_TOKEN", raising=False)
+        assert app_main.load_env_token(tmp_path / ".env") == ""
+
+    def test_save_and_load_token(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.delenv("VIOTP_API_TOKEN", raising=False)
+        env_file = tmp_path / ".env"
+        app_main.save_env_token("abc123token", env_file)
+        assert app_main.load_env_token(env_file) == "abc123token"
+
+    def test_save_preserves_comments_and_other_keys(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.delenv("VIOTP_API_TOKEN", raising=False)
+        env_file = tmp_path / ".env"
+        env_file.write_text("# comment\nOTHER_KEY=1\nVIOTP_API_TOKEN=old\n", encoding="utf-8")
+
+        app_main.save_env_token("new_tok", env_file)
+        text = env_file.read_text(encoding="utf-8")
+        assert "# comment" in text
+        assert "OTHER_KEY=1" in text
+        assert app_main.load_env_token(env_file) == "new_tok"
+
+    def test_falls_back_to_process_env(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("VIOTP_API_TOKEN", "from_os_env")
+        env_file = tmp_path / ".env"
+        env_file.write_text("VIOTP_API_TOKEN=\n", encoding="utf-8")
+        assert app_main.load_env_token(env_file) == "from_os_env"

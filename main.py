@@ -1,0 +1,1258 @@
+"""Tkinter GUI tool: rent ViOTP numbers, paste into Windows app, check until valid."""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, scrolledtext, ttk
+from typing import Callable
+
+import requests
+
+from desktop_automation import (
+    BannerDetector,
+    DetectionResult,
+    capture_screen_bgr,
+    enable_dpi_awareness,
+    get_cursor_pos,
+    get_virtual_screen_bounds,
+    is_failsafe_corner,
+    is_stop_key_pressed,
+    paste_phone_and_check,
+    play_found_alert,
+    set_clipboard_text,
+)
+from viotp_client import ViOTPClient, ViOTPError, format_phone_with_zero
+
+APP_DIR = Path(__file__).resolve().parent
+ENV_PATH = APP_DIR / ".env"
+CONFIG_PATH = APP_DIR / "config.json"
+HISTORY_PATH = APP_DIR / "history.csv"
+DEFAULT_TEMPLATE_PATH = APP_DIR / "assets" / "invalid_banner.png"
+DEFAULT_TEST_PHONES = "0900000001, 0900000002"
+
+FATAL_ERROR_CODES = {
+    "invalid_token",
+    "api_disabled",
+    "api_not_supported",
+    "service_closed",
+    "invalid_carrier",
+    "invalid_prefix",
+}
+
+RUNNING_STATUS_TEXT = "Đang chạy (F8 hoặc đưa chuột góc trên-trái để dừng)"
+
+
+def decide_rent_error_action(
+    err: ViOTPError,
+    waiting_limit_sleep: float,
+    low_balance_sleep: float,
+) -> tuple[str, float, str]:
+    """Decide whether a ViOTP rent error should pause/retry or stop the loop."""
+    if err.code == "insufficient_balance":
+        return (
+            "wait",
+            float(low_balance_sleep),
+            f"Hết tiền ({err.detail}). Tạm dừng chờ hoàn tiền {low_balance_sleep / 60:.1f} phút ({low_balance_sleep:.0f}s) rồi thử lại...",
+        )
+    if err.code in FATAL_ERROR_CODES:
+        return ("stop", 0.0, f"LỖI DỪNG TOOL [{err.code}]: {err.detail}")
+    if err.code == "waiting_limit":
+        return (
+            "wait",
+            float(waiting_limit_sleep),
+            f"Chạm waiting_limit ({err.detail}). Các số bỏ qua tự hết hạn sau 4-7 phút. Nghỉ {waiting_limit_sleep:.0f}s...",
+        )
+    if err.code == "too_many_requests":
+        wait_s = max(err.retry_after or 5.0, 5.0)
+        return ("wait", wait_s, f"Rate limit (too_many_requests). Chờ {wait_s:.1f}s...")
+    return ("wait", 5.0, f"Lỗi tạm thời [{err.code}]: {err.detail}. Thử lại sau 5s...")
+
+
+def parse_test_phones(raw: str) -> list[str]:
+    """Parse comma/newline/semicolon-separated test phone numbers normalized with leading 0."""
+    tokens = re.split(r"[\s,;]+", raw.strip())
+    return [format_phone_with_zero(tok, "VN") for tok in tokens if tok.strip()]
+
+
+def evaluate_test_phones(
+    phones: list[str],
+    check_one: Callable[[str], DetectionResult | None],
+) -> str | None:
+    """Run check_one over test phones in order and return the first valid phone."""
+    for phone in phones:
+        res = check_one(phone)
+        if res is None:
+            return None
+
+        if not res.is_invalid:
+            return phone
+    return None
+
+
+
+def load_env_token(env_path: Path = ENV_PATH) -> str:
+    """Load VIOTP_API_TOKEN from .env file first, falling back to process env."""
+    if env_path.exists():
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            if key.strip() == "VIOTP_API_TOKEN":
+                cleaned = val.strip()
+                if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+                    cleaned = cleaned[1:-1].strip()
+                if cleaned:
+                    return cleaned
+    return os.environ.get("VIOTP_API_TOKEN", "").strip()
+
+
+def save_env_token(token: str, env_path: Path = ENV_PATH) -> None:
+    """Persist VIOTP_API_TOKEN into .env while preserving comments and other keys."""
+    clean_token = token.strip()
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    updated: list[str] = []
+    replaced = False
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped.startswith("#") and "=" in stripped:
+            key, _ = stripped.split("=", 1)
+            if key.strip() == "VIOTP_API_TOKEN":
+                updated.append(f"VIOTP_API_TOKEN={clean_token}")
+                replaced = True
+                continue
+        updated.append(raw_line)
+    if not replaced:
+        if not updated:
+            updated.append("# ViOTP API Token (32 ky tu)")
+        updated.append(f"VIOTP_API_TOKEN={clean_token}")
+    env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+class ScreenPickerOverlay(tk.Toplevel):
+    """Full virtual-screen translucent overlay for picking a point or dragging an ROI."""
+
+    def __init__(
+        self,
+        master: tk.Tk,
+        mode: str,
+        prompt: str,
+        on_done: Callable[[tuple[int, ...] | None], None],
+    ) -> None:
+        super().__init__(master)
+        self.mode = mode
+        self.on_done = on_done
+        self._start: tuple[int, int] | None = None
+        self._rect_id: int | None = None
+
+        vx, vy, vw, vh = get_virtual_screen_bounds()
+        self.vx = vx
+        self.vy = vy
+
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.25)
+        self.configure(bg="black", cursor="crosshair")
+        self.geometry(f"{vw}x{vh}+{vx}+{vy}")
+
+        self.canvas = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_text(
+            vw // 2,
+            40,
+            text=f"{prompt}  (Nhấn ESC để hủy)",
+            fill="#00FF99",
+            font=("Segoe UI", 14, "bold"),
+        )
+
+        self.bind("<Escape>", self._cancel)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        if mode == "region":
+            self.canvas.bind("<B1-Motion>", self._on_drag)
+            self.canvas.bind("<ButtonRelease-1>", self._on_release)
+
+        self.focus_force()
+        self.grab_set()
+
+    def _cancel(self, _event: tk.Event | None = None) -> None:
+        self.grab_release()
+        self.destroy()
+        self.on_done(None)
+
+    def _on_press(self, event: tk.Event) -> None:
+        px, py = get_cursor_pos()
+        if self.mode == "point":
+            self.grab_release()
+            self.destroy()
+            self.on_done((px, py))
+            return
+
+        self._start = (px, py)
+        cx, cy = event.x, event.y
+        if self._rect_id is not None:
+            self.canvas.delete(self._rect_id)
+        self._rect_id = self.canvas.create_rectangle(
+            cx, cy, cx, cy, outline="#FF2E2E", width=3
+        )
+        self._canvas_start = (cx, cy)
+
+    def _on_drag(self, event: tk.Event) -> None:
+        if self._rect_id is None:
+            return
+        x0, y0 = self._canvas_start
+        self.canvas.coords(self._rect_id, x0, y0, event.x, event.y)
+
+    def _on_release(self, _event: tk.Event) -> None:
+        if self._start is None:
+            return
+        ex, ey = get_cursor_pos()
+        sx, sy = self._start
+        x1, x2 = min(sx, ex), max(sx, ex)
+        y1, y2 = min(sy, ey), max(sy, ey)
+        self.grab_release()
+        self.destroy()
+        if (x2 - x1) < 10 or (y2 - y1) < 10:
+            messagebox.showwarning("Vùng quá nhỏ", "Vui lòng kéo chọn vùng tối thiểu 10x10 pixel.")
+            self.on_done(None)
+            return
+        self.on_done((x1, y1, x2, y2))
+
+
+class App(tk.Tk):
+    """Main desktop automation GUI for ViOTP phone verification."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("ViOTP Auto Check SĐT")
+        self.geometry("820x780")
+        self.minsize(760, 700)
+
+        self._stop_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
+        self._services: list[dict] = []
+        self._token_visible = False
+        self._attempts = 0
+        self._last_valid_rental_id: int | None = None
+
+        self._build_vars()
+        self._build_ui()
+        self._load_config()
+        self._update_template_label()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _build_vars(self) -> None:
+        self.var_token = tk.StringVar()
+        self.var_service_display = tk.StringVar()
+        self.var_service_id = tk.StringVar(value="1")
+        self.var_carriers = tk.StringVar()
+        self.var_include_prefixes = tk.StringVar()
+        self.var_exclude_prefixes = tk.StringVar()
+
+        self.var_phone_x = tk.StringVar(value="0")
+        self.var_phone_y = tk.StringVar(value="0")
+        self.var_check_x = tk.StringVar(value="0")
+        self.var_check_y = tk.StringVar(value="0")
+        self.var_use_check_click = tk.BooleanVar(value=False)
+        self.roi: list[int] | None = None
+        self.var_roi_text = tk.StringVar(value="Toàn màn hình")
+        self.var_template_status = tk.StringVar()
+
+        self.var_wait_after_click = tk.StringVar(value="2.5")
+        self.var_min_rent_interval = tk.StringVar(value="3.2")
+        self.var_waiting_limit_sleep = tk.StringVar(value="15")
+        self.var_low_balance_wait_min = tk.StringVar(value="7")
+        self.var_threshold = tk.StringVar(value="0.78")
+        self.var_use_typing = tk.BooleanVar(value=False)
+        self.var_test_phones = tk.StringVar(value=DEFAULT_TEST_PHONES)
+
+        self.var_balance = tk.StringVar(value="Số dư: --")
+        self.var_attempts = tk.StringVar(value="Đã thử: 0")
+        self.var_status = tk.StringVar(value="Trạng thái: Sẵn sàng")
+        self.var_valid_phone = tk.StringVar(value="--")
+        self.var_valid_id = tk.StringVar(value="--")
+
+    def _build_ui(self) -> None:
+        pad = {"padx": 8, "pady": 4}
+        container = ttk.Frame(self, padding=10)
+        container.pack(fill="both", expand=True)
+
+        # --- Khung 1: Kết nối ViOTP ---
+        f_api = ttk.LabelFrame(container, text="1. Kết nối ViOTP", padding=8)
+        f_api.pack(fill="x", **pad)
+        f_api.columnconfigure(1, weight=1)
+
+        ttk.Label(f_api, text="API Token:").grid(row=0, column=0, sticky="w", padx=4, pady=3)
+        tok_frame = ttk.Frame(f_api)
+        tok_frame.grid(row=0, column=1, columnspan=3, sticky="ew", padx=4, pady=3)
+        tok_frame.columnconfigure(0, weight=1)
+        self.entry_token = ttk.Entry(tok_frame, textvariable=self.var_token, show="*")
+        self.entry_token.grid(row=0, column=0, sticky="ew")
+        self.btn_toggle_tok = ttk.Button(
+            tok_frame, text="Hiện", width=6, command=self._toggle_token_visibility
+        )
+        self.btn_toggle_tok.grid(row=0, column=1, padx=(4, 0))
+        self.btn_load_services = ttk.Button(
+            tok_frame, text="Tải dịch vụ & Số dư", command=self._on_load_services
+        )
+        self.btn_load_services.grid(row=0, column=2, padx=(6, 0))
+
+        ttk.Label(f_api, text="Dịch vụ:").grid(row=1, column=0, sticky="w", padx=4, pady=3)
+        self.combo_service = ttk.Combobox(
+            f_api, textvariable=self.var_service_display, state="readonly"
+        )
+        self.combo_service.grid(row=1, column=1, sticky="ew", padx=4, pady=3)
+        self.combo_service.bind("<<ComboboxSelected>>", self._on_service_selected)
+
+        ttk.Label(f_api, text="Service ID:").grid(row=1, column=2, sticky="e", padx=4, pady=3)
+        ttk.Entry(f_api, textvariable=self.var_service_id, width=10).grid(
+            row=1, column=3, sticky="w", padx=4, pady=3
+        )
+
+        ttk.Label(f_api, text="Nhà mạng (tuỳ chọn):").grid(
+            row=2, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_api, textvariable=self.var_carriers).grid(
+            row=2, column=1, sticky="ew", padx=4, pady=3
+        )
+        ttk.Label(f_api, text="VD: VIETTEL,VINAPHONE (trống = tất cả)").grid(
+            row=2, column=2, columnspan=2, sticky="w", padx=4, pady=3
+        )
+
+        ttk.Label(f_api, text="Đầu số lấy:").grid(row=3, column=0, sticky="w", padx=4, pady=3)
+        pref_frame = ttk.Frame(f_api)
+        pref_frame.grid(row=3, column=1, columnspan=3, sticky="ew", padx=4, pady=3)
+        pref_frame.columnconfigure(0, weight=1)
+        pref_frame.columnconfigure(2, weight=1)
+        ttk.Entry(pref_frame, textvariable=self.var_include_prefixes).grid(
+            row=0, column=0, sticky="ew"
+        )
+        ttk.Label(pref_frame, text="Đầu số loại trừ:").grid(row=0, column=1, padx=(10, 4))
+        ttk.Entry(pref_frame, textvariable=self.var_exclude_prefixes).grid(
+            row=0, column=2, sticky="ew"
+        )
+
+        # --- Khung 2: Tọa độ & Nhận diện cửa sổ đích ---
+        f_ui = ttk.LabelFrame(
+            container, text="2. Tọa độ & Nhận diện cửa sổ đích", padding=8
+        )
+        f_ui.pack(fill="x", **pad)
+        f_ui.columnconfigure(5, weight=1)
+
+        ttk.Label(f_ui, text="Ô nhập SĐT (X, Y):").grid(
+            row=0, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_ui, textvariable=self.var_phone_x, width=7).grid(row=0, column=1, padx=2)
+        ttk.Entry(f_ui, textvariable=self.var_phone_y, width=7).grid(row=0, column=2, padx=2)
+        ttk.Button(
+            f_ui,
+            text="Chọn điểm",
+            command=lambda: self._pick_point("phone"),
+        ).grid(row=0, column=3, padx=6)
+
+        ttk.Label(f_ui, text="Click Kiểm tra / ra ngoài (X, Y):").grid(
+            row=1, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_ui, textvariable=self.var_check_x, width=7).grid(row=1, column=1, padx=2)
+        ttk.Entry(f_ui, textvariable=self.var_check_y, width=7).grid(row=1, column=2, padx=2)
+        check_btns = ttk.Frame(f_ui)
+        check_btns.grid(row=1, column=3, sticky="w", padx=6)
+        ttk.Button(
+            check_btns,
+            text="Chọn điểm",
+            command=lambda: self._pick_point("check"),
+        ).pack(side="left")
+        ttk.Checkbutton(
+            check_btns,
+            text="Bật click này",
+            variable=self.var_use_check_click,
+        ).pack(side="left", padx=(6, 0))
+
+        ttk.Button(f_ui, text="Test dán thử SĐT", command=self._test_paste).grid(
+            row=0, column=4, rowspan=2, padx=8, sticky="ns"
+        )
+
+        ttk.Label(f_ui, text="Vùng kết quả (ROI):").grid(
+            row=2, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Label(f_ui, textvariable=self.var_roi_text).grid(
+            row=2, column=1, columnspan=2, sticky="w", padx=4
+        )
+        roi_btns = ttk.Frame(f_ui)
+        roi_btns.grid(row=2, column=3, columnspan=3, sticky="w", padx=4, pady=3)
+        ttk.Button(roi_btns, text="Khoanh vùng", command=self._pick_roi).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(
+            roi_btns,
+            text="Xóa vùng (quét toàn màn hình)",
+            command=self._clear_roi,
+        ).pack(side="left")
+
+        ttk.Label(f_ui, text="Ảnh mẫu báo lỗi:").grid(
+            row=3, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Label(f_ui, textvariable=self.var_template_status).grid(
+            row=3, column=1, columnspan=2, sticky="w", padx=4
+        )
+        tpl_btns = ttk.Frame(f_ui)
+        tpl_btns.grid(row=3, column=3, columnspan=3, sticky="w", padx=4, pady=3)
+        ttk.Button(
+            tpl_btns, text="Chụp lại ảnh mẫu lỗi", command=self._recapture_template
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            tpl_btns, text="Test nhận diện ngay", command=self._test_detect
+        ).pack(side="left")
+
+        # --- Khung 3: Tham số chạy ---
+        f_cfg = ttk.LabelFrame(container, text="3. Tham số chạy", padding=8)
+        f_cfg.pack(fill="x", **pad)
+
+        ttk.Label(f_cfg, text="Chờ sau khi dán SĐT (s):").grid(
+            row=0, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_cfg, textvariable=self.var_wait_after_click, width=7).grid(
+            row=0, column=1, padx=4
+        )
+
+        ttk.Label(f_cfg, text="Nghỉ giữa 2 lần thuê (s):").grid(
+            row=0, column=2, sticky="w", padx=(12, 4), pady=3
+        )
+        ttk.Entry(f_cfg, textvariable=self.var_min_rent_interval, width=7).grid(
+            row=0, column=3, padx=4
+        )
+
+        ttk.Label(f_cfg, text="Chờ khi chạm waiting_limit (s):").grid(
+            row=1, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_cfg, textvariable=self.var_waiting_limit_sleep, width=7).grid(
+            row=1, column=1, padx=4
+        )
+
+        ttk.Label(f_cfg, text="Ngưỡng khớp lỗi (0-1):").grid(
+            row=1, column=2, sticky="w", padx=(12, 4), pady=3
+        )
+        ttk.Entry(f_cfg, textvariable=self.var_threshold, width=7).grid(
+            row=1, column=3, padx=4
+        )
+
+        ttk.Label(f_cfg, text="Chờ khi hết tiền (phút):").grid(
+            row=2, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_cfg, textvariable=self.var_low_balance_wait_min, width=7).grid(
+            row=2, column=1, padx=4
+        )
+
+        ttk.Checkbutton(
+            f_cfg,
+            text="Gõ từng số thay vì dán (Ctrl+V)",
+            variable=self.var_use_typing,
+        ).grid(row=0, column=4, rowspan=3, padx=(14, 4), sticky="w")
+
+        # --- Khung 4: Điều khiển & Kết quả hợp lệ ---
+        f_ctrl = ttk.LabelFrame(
+            container, text="4. Điều khiển & Số hợp lệ tìm thấy", padding=8
+        )
+        f_ctrl.pack(fill="x", **pad)
+
+        btn_row = ttk.Frame(f_ctrl)
+        btn_row.pack(fill="x", pady=(0, 6))
+
+        self.btn_start = tk.Button(
+            btn_row,
+            text="BẮT ĐẦU",
+            bg="#15803D",
+            fg="white",
+            activebackground="#166534",
+            activeforeground="white",
+            font=("Segoe UI", 10, "bold"),
+            width=14,
+            command=self._start_loop,
+        )
+        self.btn_start.pack(side="left", padx=(0, 8))
+
+        self.btn_stop = tk.Button(
+            btn_row,
+            text="DỪNG (F8)",
+            bg="#B91C1C",
+            fg="white",
+            activebackground="#991B1B",
+            activeforeground="white",
+            font=("Segoe UI", 10, "bold"),
+            width=14,
+            state="disabled",
+            command=self._stop_loop,
+        )
+        self.btn_stop.pack(side="left", padx=(0, 14))
+
+        ttk.Label(btn_row, textvariable=self.var_balance, font=("Segoe UI", 9, "bold")).pack(
+            side="left", padx=(0, 14)
+        )
+        ttk.Label(btn_row, textvariable=self.var_attempts).pack(side="left", padx=(0, 14))
+        ttk.Label(btn_row, textvariable=self.var_status).pack(side="left")
+
+        test_row = ttk.Frame(f_ctrl)
+        test_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(test_row, text="Chạy thử (Không gọi API):").pack(side="left", padx=(0, 6))
+        ttk.Entry(test_row, textvariable=self.var_test_phones).pack(
+            side="left", fill="x", expand=True, padx=(0, 8)
+        )
+        self.btn_start_test = tk.Button(
+            test_row,
+            text="CHẠY THỬ (NO API)",
+            bg="#1D4ED8",
+            fg="white",
+            activebackground="#1E40AF",
+            activeforeground="white",
+            font=("Segoe UI", 9, "bold"),
+            width=18,
+            command=self._start_test_loop,
+        )
+        self.btn_start_test.pack(side="left")
+
+        found_row = ttk.Frame(f_ctrl)
+        found_row.pack(fill="x")
+        ttk.Label(found_row, text="Số hợp lệ tìm thấy:").pack(side="left", padx=(0, 6))
+        ttk.Label(
+            found_row,
+            textvariable=self.var_valid_phone,
+            font=("Consolas", 13, "bold"),
+            foreground="#15803D",
+        ).pack(side="left", padx=(0, 12))
+        ttk.Label(found_row, text="Rental ID:").pack(side="left", padx=(0, 4))
+        ttk.Label(found_row, textvariable=self.var_valid_id, font=("Consolas", 10)).pack(
+            side="left", padx=(0, 12)
+        )
+        ttk.Button(found_row, text="Copy SĐT", command=self._copy_valid_phone).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(found_row, text="Kiểm tra OTP", command=self._check_valid_otp).pack(
+            side="left"
+        )
+
+        # --- Khung 5: Nhật ký hoạt động ---
+        f_log = ttk.LabelFrame(container, text="5. Nhật ký hoạt động", padding=8)
+        f_log.pack(fill="both", expand=True, **pad)
+        self.txt_log = scrolledtext.ScrolledText(
+            f_log, height=12, state="disabled", font=("Consolas", 9)
+        )
+        self.txt_log.pack(fill="both", expand=True)
+
+    # --- Helpers ---
+    def _log(self, msg: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}\n"
+
+        def _append() -> None:
+            self.txt_log.configure(state="normal")
+            self.txt_log.insert("end", line)
+            self.txt_log.see("end")
+            self.txt_log.configure(state="disabled")
+
+        self.after(0, _append)
+
+    def _toggle_token_visibility(self) -> None:
+        self._token_visible = not self._token_visible
+        self.entry_token.configure(show="" if self._token_visible else "*")
+        self.btn_toggle_tok.configure(text="Ẩn" if self._token_visible else "Hiện")
+
+    def _update_template_label(self) -> None:
+        if DEFAULT_TEMPLATE_PATH.exists():
+            self.var_template_status.set(f"Sẵn sàng ({DEFAULT_TEMPLATE_PATH.name})")
+        else:
+            self.var_template_status.set("Chưa có ảnh mẫu!")
+
+    def _update_roi_label(self) -> None:
+        if self.roi and len(self.roi) == 4:
+            x1, y1, x2, y2 = self.roi
+            self.var_roi_text.set(f"({x1}, {y1}) -> ({x2}, {y2})")
+        else:
+            self.var_roi_text.set("Toàn màn hình")
+
+    def _parse_csv_list(self, raw: str) -> list[str]:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+
+    def _load_config(self) -> None:
+        self.var_token.set(load_env_token())
+        if not CONFIG_PATH.exists():
+            return
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception as exc:
+            self._log(f"Không đọc được config.json: {exc}")
+            return
+
+        self.var_service_id.set(str(cfg.get("service_id", "1")))
+        self.var_carriers.set(str(cfg.get("carriers", "")))
+        self.var_include_prefixes.set(str(cfg.get("include_prefixes", "")))
+        self.var_exclude_prefixes.set(str(cfg.get("exclude_prefixes", "")))
+        self.var_phone_x.set(str(cfg.get("phone_x", "0")))
+        self.var_phone_y.set(str(cfg.get("phone_y", "0")))
+        self.var_check_x.set(str(cfg.get("check_x", "0")))
+        self.var_check_y.set(str(cfg.get("check_y", "0")))
+        self.var_use_check_click.set(bool(cfg.get("use_check_click", False)))
+        self.roi = cfg.get("roi")
+        self._update_roi_label()
+        self.var_wait_after_click.set(str(cfg.get("wait_after_click", "2.5")))
+        self.var_min_rent_interval.set(str(cfg.get("min_rent_interval", "3.2")))
+        self.var_waiting_limit_sleep.set(str(cfg.get("waiting_limit_sleep", "15.0")))
+        self.var_low_balance_wait_min.set(str(cfg.get("low_balance_wait_minutes", "7")))
+        self.var_threshold.set(str(cfg.get("threshold", "0.78")))
+        self.var_use_typing.set(bool(cfg.get("use_typing", False)))
+        self.var_test_phones.set(str(cfg.get("test_phones", DEFAULT_TEST_PHONES)))
+
+    def _save_config(self) -> None:
+        save_env_token(self.var_token.get().strip())
+        cfg = {
+            "service_id": self.var_service_id.get().strip(),
+            "carriers": self.var_carriers.get().strip(),
+            "include_prefixes": self.var_include_prefixes.get().strip(),
+            "exclude_prefixes": self.var_exclude_prefixes.get().strip(),
+            "phone_x": self.var_phone_x.get().strip(),
+            "phone_y": self.var_phone_y.get().strip(),
+            "check_x": self.var_check_x.get().strip(),
+            "check_y": self.var_check_y.get().strip(),
+            "use_check_click": bool(self.var_use_check_click.get()),
+            "roi": self.roi,
+            "wait_after_click": self.var_wait_after_click.get().strip(),
+            "min_rent_interval": self.var_min_rent_interval.get().strip(),
+            "waiting_limit_sleep": self.var_waiting_limit_sleep.get().strip(),
+            "low_balance_wait_minutes": self.var_low_balance_wait_min.get().strip(),
+            "threshold": self.var_threshold.get().strip(),
+            "use_typing": bool(self.var_use_typing.get()),
+            "test_phones": self.var_test_phones.get().strip(),
+        }
+        try:
+            CONFIG_PATH.write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:
+            self._log(f"Không lưu được config.json: {exc}")
+
+    def _append_history(
+        self,
+        rental_id: int | str,
+        phone: str,
+        balance: int | str,
+        score: float | str,
+        result: str,
+        note: str = "",
+    ) -> None:
+        write_header = not HISTORY_PATH.exists()
+        with HISTORY_PATH.open("a", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            if write_header:
+                writer.writerow(
+                    ["timestamp", "rental_id", "phone", "balance", "match_score", "result", "note"]
+                )
+            writer.writerow(
+                [
+                    datetime.now().isoformat(timespec="seconds"),
+                    rental_id,
+                    phone,
+                    balance,
+                    f"{score:.3f}" if isinstance(score, float) else score,
+                    result,
+                    note,
+                ]
+            )
+
+    # --- Actions ---
+    def _on_load_services(self) -> None:
+        token = self.var_token.get().strip()
+        if not token:
+            messagebox.showwarning("Thiếu Token", "Vui lòng nhập API Token ViOTP.")
+            return
+        self.btn_load_services.configure(state="disabled")
+        self._log("Đang tải danh sách dịch vụ và số dư từ ViOTP...")
+
+        def _task() -> None:
+            try:
+                client = ViOTPClient(token)
+                balance = client.get_balance()
+                services = sorted(
+                    client.get_services(), key=lambda s: str(s.get("name", "")).lower()
+                )
+
+                def _apply() -> None:
+                    self._services = services
+                    items = [
+                        f"{s['id']} - {s['name']} ({int(s['price']):,}đ)" for s in services
+                    ]
+                    self.combo_service["values"] = items
+                    cur_id = self.var_service_id.get().strip()
+                    matched = next(
+                        (
+                            f"{s['id']} - {s['name']} ({int(s['price']):,}đ)"
+                            for s in services
+                            if str(s["id"]) == cur_id
+                        ),
+                        None,
+                    )
+                    if matched:
+                        self.var_service_display.set(matched)
+                    elif items:
+                        self.var_service_display.set(items[0])
+                        self.var_service_id.set(str(services[0]["id"]))
+                    self.var_balance.set(f"Số dư: {balance:,}đ")
+                    self.btn_load_services.configure(state="normal")
+                    self._save_config()
+                    self._log(
+                        f"Đã tải {len(services)} dịch vụ. Số dư hiện tại: {balance:,}đ"
+                    )
+
+                self.after(0, _apply)
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _fail() -> None:
+                    self.btn_load_services.configure(state="normal")
+                    self._log(f"Lỗi tải dịch vụ: {err_msg}")
+                    messagebox.showerror("Lỗi ViOTP", err_msg)
+
+                self.after(0, _fail)
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _on_service_selected(self, _event: tk.Event) -> None:
+        val = self.var_service_display.get()
+        if " - " in val:
+            self.var_service_id.set(val.split(" - ", 1)[0].strip())
+
+    def _pick_point(self, target: str) -> None:
+        prompt = (
+            "Click vào Ô NHẬP SĐT trên cửa sổ đích"
+            if target == "phone"
+            else "Click vào NÚT KIỂM TRA trên cửa sổ đích"
+        )
+        self.withdraw()
+        self.update_idletasks()
+        time.sleep(0.2)
+
+        def _done(res: tuple[int, ...] | None) -> None:
+            self.deiconify()
+            self.lift()
+            if res and len(res) == 2:
+                x, y = res
+                if target == "phone":
+                    self.var_phone_x.set(str(x))
+                    self.var_phone_y.set(str(y))
+                    self._log(f"Đã chọn tọa độ Ô nhập SĐT: ({x}, {y})")
+                else:
+                    self.var_check_x.set(str(x))
+                    self.var_check_y.set(str(y))
+                    self.var_use_check_click.set(True)
+                    self._log(f"Đã chọn tọa độ click kiểm tra / ra ngoài: ({x}, {y})")
+                self._save_config()
+
+        ScreenPickerOverlay(self, "point", prompt, _done)
+
+    def _pick_roi(self) -> None:
+        self.withdraw()
+        self.update_idletasks()
+        time.sleep(0.2)
+
+        def _done(res: tuple[int, ...] | None) -> None:
+            self.deiconify()
+            self.lift()
+            if res and len(res) == 4:
+                self.roi = list(res)
+                self._update_roi_label()
+                self._save_config()
+                self._log(f"Đã đặt vùng ROI kết quả: {self.roi}")
+
+        ScreenPickerOverlay(
+            self, "region", "Kéo chuột khoanh vùng nơi hiện thông báo kết quả", _done
+        )
+
+    def _clear_roi(self) -> None:
+        self.roi = None
+        self._update_roi_label()
+        self._save_config()
+        self._log("Đã chuyển sang quét toàn màn hình.")
+
+    def _recapture_template(self) -> None:
+        self.withdraw()
+        self.update_idletasks()
+        time.sleep(0.2)
+
+        def _done(res: tuple[int, ...] | None) -> None:
+            if res and len(res) == 4:
+                time.sleep(0.2)
+                try:
+                    bgr = capture_screen_bgr(tuple(res))  # type: ignore[arg-type]
+                    DEFAULT_TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                    import cv2
+
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    from PIL import Image
+
+                    Image.fromarray(rgb).save(DEFAULT_TEMPLATE_PATH)
+                    self._update_template_label()
+                    self._log(f"Đã lưu ảnh mẫu mới: {DEFAULT_TEMPLATE_PATH}")
+                except Exception as exc:
+                    self._log(f"Lỗi chụp lại ảnh mẫu: {exc}")
+            self.deiconify()
+            self.lift()
+
+        ScreenPickerOverlay(
+            self, "region", "Kéo chuột khoanh đúng khung thông báo 'Không tìm thấy người dùng'", _done
+        )
+
+    def _test_detect(self) -> None:
+        if not DEFAULT_TEMPLATE_PATH.exists():
+            messagebox.showwarning("Thiếu ảnh mẫu", "Không tìm thấy ảnh mẫu báo lỗi.")
+            return
+        try:
+            threshold = float(self.var_threshold.get())
+        except ValueError:
+            messagebox.showwarning("Sai tham số", "Ngưỡng khớp lỗi phải là số (vd 0.78).")
+            return
+
+        self.withdraw()
+        self.update_idletasks()
+        time.sleep(0.25)
+        try:
+            region = tuple(self.roi) if self.roi and len(self.roi) == 4 else None
+            scr = capture_screen_bgr(region, pad=40)  # type: ignore[arg-type]
+            detector = BannerDetector(DEFAULT_TEMPLATE_PATH)
+            res = detector.detect(scr, threshold=threshold)
+        except Exception as exc:
+            self.deiconify()
+            self.lift()
+            self._log(f"Lỗi test nhận diện: {exc}")
+            messagebox.showerror("Lỗi nhận diện", str(exc))
+            return
+
+        self.deiconify()
+        self.lift()
+        verdict = "KHÔNG HỢP LỆ (phát hiện banner lỗi)" if res.is_invalid else "HỢP LỆ (không thấy banner lỗi)"
+        msg = f"Kết quả: {verdict}\nScore: {res.score:.3f} (ngưỡng: {threshold:.2f}, scale: {res.scale:.2f})"
+        self._log(f"Test nhận diện -> {verdict} | score={res.score:.3f}, scale={res.scale:.2f}")
+        messagebox.showinfo("Test nhận diện", msg)
+
+    def _test_paste(self) -> None:
+        try:
+            px, py = int(self.var_phone_x.get()), int(self.var_phone_y.get())
+            cx, cy = int(self.var_check_x.get()), int(self.var_check_y.get())
+        except ValueError:
+            messagebox.showwarning("Sai tọa độ", "Tọa độ X, Y phải là số nguyên.")
+            return
+        if px == 0 and py == 0:
+            messagebox.showwarning("Chưa chọn tọa độ", "Vui lòng chọn tọa độ Ô nhập SĐT.")
+            return
+        use_check_click = bool(self.var_use_check_click.get())
+        if use_check_click and (cx == 0 and cy == 0):
+            messagebox.showwarning(
+                "Chưa chọn tọa độ",
+                "Bạn đang bật click Kiểm tra / ra ngoài nhưng chưa chọn tọa độ.",
+            )
+            return
+
+        check_pos = (cx, cy) if use_check_click else None
+        use_typing = bool(self.var_use_typing.get())
+        self._log("Test dán thử số 0900000001...")
+        threading.Thread(
+            target=lambda: paste_phone_and_check("0900000001", (px, py), check_pos, use_typing),
+            daemon=True,
+        ).start()
+
+    def _copy_valid_phone(self) -> None:
+        phone = self.var_valid_phone.get().strip()
+        if phone and phone != "--":
+            set_clipboard_text(phone)
+            self._log(f"Đã copy SĐT {phone} vào clipboard.")
+
+    def _check_valid_otp(self) -> None:
+        token = self.var_token.get().strip()
+        if not token or self._last_valid_rental_id is None:
+            messagebox.showinfo("Thông báo", "Chưa có lượt thuê hợp lệ nào để kiểm tra OTP.")
+            return
+        rental_id = self._last_valid_rental_id
+
+        def _task() -> None:
+            try:
+                data = ViOTPClient(token).get_rental(rental_id)
+                status = data.get("status")
+                if status == 1:
+                    msg = f"Mã OTP: {data.get('code')}\nNội dung: {data.get('content')}"
+                elif status == 2:
+                    msg = "Lượt thuê đã hết hạn và được hoàn tiền."
+                else:
+                    msg = "Đang chờ tin nhắn (status = 0)."
+                self._log(f"Kiểm tra OTP ID={rental_id}: {msg.replace(chr(10), ' | ')}")
+                self.after(0, lambda: messagebox.showinfo("Trạng thái OTP", msg))
+            except Exception as exc:
+                err_msg = str(exc)
+                self._log(f"Lỗi kiểm tra OTP: {err_msg}")
+                self.after(0, lambda: messagebox.showerror("Lỗi OTP", err_msg))
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    # --- Loop Control ---
+    def _collect_automation_params(self) -> dict | None:
+        if not DEFAULT_TEMPLATE_PATH.exists():
+            messagebox.showwarning("Thiếu ảnh mẫu", f"Không tìm thấy {DEFAULT_TEMPLATE_PATH}.")
+            return None
+
+
+        try:
+            phone_pos = (int(self.var_phone_x.get()), int(self.var_phone_y.get()))
+            check_coords = (int(self.var_check_x.get()), int(self.var_check_y.get()))
+            wait_after_click = float(self.var_wait_after_click.get())
+            min_rent_interval = float(self.var_min_rent_interval.get())
+            waiting_limit_sleep = float(self.var_waiting_limit_sleep.get())
+            low_balance_wait_min = float(self.var_low_balance_wait_min.get())
+            threshold = float(self.var_threshold.get())
+        except ValueError:
+            messagebox.showwarning("Sai tham số", "Vui lòng kiểm tra lại tọa độ và các tham số số.")
+            return None
+
+
+        if phone_pos == (0, 0):
+            messagebox.showwarning("Chưa chọn tọa độ", "Vui lòng chọn tọa độ Ô nhập SĐT.")
+            return None
+
+
+        use_check_click = bool(self.var_use_check_click.get())
+        if use_check_click and check_coords == (0, 0):
+            messagebox.showwarning(
+                "Chưa chọn tọa độ",
+                "Bạn đang bật 'Click Kiểm tra / ra ngoài' nhưng chưa chọn tọa độ.",
+            )
+            return None
+
+
+        return {
+            "phone_pos": phone_pos,
+            "check_pos": check_coords if use_check_click else None,
+            "roi": tuple(self.roi) if self.roi and len(self.roi) == 4 else None,
+            "wait_after_click": max(0.2, wait_after_click),
+            "min_rent_interval": max(0.5, min_rent_interval),
+            "waiting_limit_sleep": max(2.0, waiting_limit_sleep),
+            "low_balance_sleep": max(10.0, low_balance_wait_min * 60.0),
+            "threshold": threshold,
+            "use_typing": bool(self.var_use_typing.get()),
+        }
+
+    def _begin_run_ui(self) -> None:
+        self._save_config()
+        self._stop_event.clear()
+        self._attempts = 0
+        self.var_attempts.set("Đã thử: 0")
+        self.var_valid_phone.set("--")
+        self.var_valid_id.set("--")
+        self._last_valid_rental_id = None
+        self.var_status.set(f"Trạng thái: {RUNNING_STATUS_TEXT}")
+        self.btn_start.configure(state="disabled")
+        self.btn_start_test.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+
+    def _start_loop(self) -> None:
+        if self._worker_thread and self._worker_thread.is_alive():
+            return
+
+        token = self.var_token.get().strip()
+        if not token:
+            messagebox.showwarning("Thiếu Token", "Vui lòng nhập API Token ViOTP.")
+            return
+
+        try:
+            service_id = int(self.var_service_id.get())
+        except ValueError:
+            messagebox.showwarning("Sai tham số", "Service ID phải là số nguyên.")
+            return
+
+        params = self._collect_automation_params()
+        if params is None:
+            return
+
+        params.update(
+            {
+                "token": token,
+                "service_id": service_id,
+                "carriers": self._parse_csv_list(self.var_carriers.get()),
+                "include_prefixes": self._parse_csv_list(self.var_include_prefixes.get()),
+                "exclude_prefixes": self._parse_csv_list(self.var_exclude_prefixes.get()),
+            }
+        )
+        self._begin_run_ui()
+
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, args=(params,), daemon=True
+        )
+        self._worker_thread.start()
+
+    def _start_test_loop(self) -> None:
+        if self._worker_thread and self._worker_thread.is_alive():
+            return
+
+        phones = parse_test_phones(self.var_test_phones.get())
+        if not phones:
+            messagebox.showwarning(
+                "Thiếu SĐT test", "Vui lòng nhập ít nhất 1 SĐT để chạy thử (không gọi API)."
+            )
+            return
+
+        params = self._collect_automation_params()
+        if params is None:
+            return
+        params["test_phones"] = phones
+        self._begin_run_ui()
+
+        self._worker_thread = threading.Thread(
+            target=self._test_worker_loop, args=(params,), daemon=True
+        )
+        self._worker_thread.start()
+
+    def _stop_loop(self) -> None:
+        self._stop_event.set()
+        self.var_status.set("Trạng thái: Đang dừng...")
+
+    def _sleep_interruptible(
+        self, seconds: float, status_prefix: str | None = None
+    ) -> bool:
+        """Sleep up to `seconds`, returning False if stopped by user, F8, or failsafe."""
+        deadline = time.monotonic() + seconds
+        last_shown_sec = -1
+        while time.monotonic() < deadline:
+            if self._stop_event.is_set():
+                return False
+            if is_stop_key_pressed():
+                self._log("Đã nhấn F8 -> Dừng tool.")
+                self._stop_event.set()
+                return False
+            if is_failsafe_corner():
+                self._log("Chuột ở góc trên-trái (failsafe) -> Dừng tool.")
+                self._stop_event.set()
+                return False
+            remaining = max(0.0, deadline - time.monotonic())
+            if status_prefix is not None:
+                rem_sec = int(remaining) + (1 if remaining % 1 > 0 else 0)
+                if rem_sec != last_shown_sec:
+                    last_shown_sec = rem_sec
+                    mins, secs = divmod(rem_sec, 60)
+                    text = f"Trạng thái: {status_prefix} còn {mins:02d}:{secs:02d} (F8 để dừng)"
+                    self.after(0, lambda t=text: self.var_status.set(t))
+            time.sleep(min(0.1, remaining))
+        if status_prefix is not None and not self._stop_event.is_set():
+            self.after(0, lambda: self.var_status.set(f"Trạng thái: {RUNNING_STATUS_TEXT}"))
+        return True
+
+    def _finish_worker(self, status_text: str) -> None:
+        def _reset() -> None:
+            self.btn_start.configure(state="normal")
+            self.btn_start_test.configure(state="normal")
+            self.btn_stop.configure(state="disabled")
+            self.var_status.set(f"Trạng thái: {status_text}")
+
+        self.after(0, _reset)
+
+    def _paste_and_detect(
+        self, phone: str, params: dict, detector: BannerDetector
+    ) -> DetectionResult | None:
+        paste_phone_and_check(
+            phone,
+            params["phone_pos"],
+            params["check_pos"],
+            use_typing=params["use_typing"],
+        )
+        if not self._sleep_interruptible(params["wait_after_click"]):
+            return None
+
+        screen_bgr = capture_screen_bgr(params["roi"], pad=40)
+        return detector.detect(screen_bgr, threshold=params["threshold"])
+
+    def _notify_found_valid(
+        self, phone: str, rental_id: int | str, score: float, mode_label: str = ""
+    ) -> None:
+        try:
+            set_clipboard_text(phone)
+        except OSError:
+            pass
+        play_found_alert()
+        title_suffix = f" ({mode_label})" if mode_label else ""
+
+        def _show() -> None:
+            self.var_valid_phone.set(phone)
+            self.var_valid_id.set(str(rental_id))
+            self.deiconify()
+            self.lift()
+            self.attributes("-topmost", True)
+            self.after(300, lambda: self.attributes("-topmost", False))
+            messagebox.showinfo(
+                f"Tìm thấy số hợp lệ!{title_suffix}",
+                f"SĐT: {phone}\nID: {rental_id}\nMatch score: {score:.3f}\n\n(Đã tự động copy SĐT vào clipboard)",
+            )
+
+        self.after(0, _show)
+
+    def _test_worker_loop(self, params: dict) -> None:
+        detector = BannerDetector(DEFAULT_TEMPLATE_PATH)
+        phones: list[str] = params["test_phones"]
+        final_status = "Đã dừng"
+        last_score = 0.0
+
+        self._log(f"Bắt đầu CHẠY THỬ (không gọi API) với {len(phones)} số: {', '.join(phones)}")
+        try:
+            def _check_one(phone: str) -> DetectionResult | None:
+                nonlocal last_score
+                if self._stop_event.is_set() or is_stop_key_pressed() or is_failsafe_corner():
+                    return None
+
+                self._attempts += 1
+                self.after(0, lambda a=self._attempts: self.var_attempts.set(f"Đã thử: {a}"))
+                self._log(f"[TEST #{self._attempts}] Thử dán số {phone}...")
+                res = self._paste_and_detect(phone, params, detector)
+                if res is None:
+                    return None
+
+                last_score = res.score
+                status_tag = "INVALID" if res.is_invalid else "VALID"
+                self._append_history("TEST", phone, "-", res.score, status_tag, f"scale={res.scale:.2f}")
+                if res.is_invalid:
+                    self._log(
+                        f"  -> KHÔNG HỢP LỆ (score={res.score:.3f}, scale={res.scale:.2f}) -> thử số tiếp"
+                    )
+                    self._sleep_interruptible(0.5)
+                else:
+                    self._log(
+                        f">>> [TEST] TÌM THẤY SỐ HỢP LỆ: {phone} (score={res.score:.3f}) <<<"
+                    )
+                return res
+
+            found = evaluate_test_phones(phones, _check_one)
+            if found is not None:
+                final_status = f"[TEST] Tìm thấy: {found}"
+                self._notify_found_valid(found, "TEST", last_score, mode_label="Chế độ Test")
+            elif not self._stop_event.is_set():
+                final_status = "[TEST] Không có số hợp lệ"
+                self._log("Đã thử hết danh sách số test, không có số nào hợp lệ.")
+        except Exception as exc:
+            self._log(f"Lỗi chạy thử: {exc}")
+            final_status = "Lỗi"
+        finally:
+            self._finish_worker(final_status)
+
+    def _worker_loop(self, params: dict) -> None:
+        client = ViOTPClient(params["token"])
+        detector = BannerDetector(DEFAULT_TEMPLATE_PATH)
+        last_rent_ts = 0.0
+        final_status = "Đã dừng"
+
+        self._log("Bắt đầu vòng lặp thuê số & kiểm tra...")
+        try:
+            while not self._stop_event.is_set():
+                if is_stop_key_pressed() or is_failsafe_corner():
+                    self._log("Phát hiện tín hiệu dừng khẩn cấp.")
+                    break
+
+                elapsed = time.monotonic() - last_rent_ts
+                remaining = params["min_rent_interval"] - elapsed
+                if remaining > 0 and last_rent_ts > 0:
+                    if not self._sleep_interruptible(remaining):
+                        break
+
+                try:
+                    last_rent_ts = time.monotonic()
+                    rental = client.rent_number(
+                        service_id=params["service_id"],
+                        carriers=params["carriers"],
+                        include_prefixes=params["include_prefixes"],
+                        exclude_prefixes=params["exclude_prefixes"],
+                    )
+                except ViOTPError as err:
+                    action, wait_s, msg = decide_rent_error_action(
+                        err,
+                        waiting_limit_sleep=params["waiting_limit_sleep"],
+                        low_balance_sleep=params["low_balance_sleep"],
+                    )
+                    self._log(msg)
+                    if action == "stop":
+                        final_status = f"Lỗi: {err.code}"
+                        self.after(
+                            0,
+                            lambda c=err.code, d=err.detail: messagebox.showerror(
+                                "Lỗi ViOTP", f"[{c}] {d}"
+                            ),
+                        )
+                        break
+
+                    countdown_prefix = None
+                    if err.code == "insufficient_balance":
+                        countdown_prefix = "Hết tiền - chờ hoàn tiền"
+                    elif err.code == "waiting_limit":
+                        countdown_prefix = "Chờ waiting_limit"
+                    if not self._sleep_interruptible(wait_s, status_prefix=countdown_prefix):
+                        break
+                    continue
+                except requests.RequestException as exc:
+                    self._log(f"Lỗi mạng: {exc}. Thử lại sau 5s...")
+                    if not self._sleep_interruptible(5.0):
+                        break
+                    continue
+
+                rental_id = int(rental["id"])
+                phone = str(rental["phone_display"])
+                balance = int(rental.get("balance", 0))
+                self._attempts += 1
+
+                self.after(
+                    0,
+                    lambda b=balance, a=self._attempts: (
+                        self.var_balance.set(f"Số dư: {b:,}đ"),
+                        self.var_attempts.set(f"Đã thử: {a}"),
+                    ),
+                )
+                self._log(f"Lần #{self._attempts}: Đã thuê {phone} (ID={rental_id}, dư {balance:,}đ)")
+
+                res = self._paste_and_detect(phone, params, detector)
+                if res is None:
+                    break
+
+                if res.is_invalid:
+                    self._append_history(
+                        rental_id, phone, balance, res.score, "INVALID", f"scale={res.scale:.2f}"
+                    )
+                    self._log(
+                        f"  -> KHÔNG HỢP LỆ (score={res.score:.3f}, scale={res.scale:.2f}) -> thuê tiếp"
+                    )
+                    continue
+
+                # Valid number found!
+                self._append_history(
+                    rental_id, phone, balance, res.score, "VALID", f"scale={res.scale:.2f}"
+                )
+                self._last_valid_rental_id = rental_id
+                self._log(
+                    f">>> TÌM THẤY SỐ HỢP LỆ: {phone} (ID={rental_id}, score={res.score:.3f}) <<<"
+                )
+                final_status = f"Tìm thấy: {phone}"
+                self._notify_found_valid(phone, rental_id, res.score)
+                break
+        except Exception as exc:
+            self._log(f"Lỗi không mong muốn: {exc}")
+            final_status = "Lỗi"
+        finally:
+            self._finish_worker(final_status)
+
+    def _on_close(self) -> None:
+        self._stop_event.set()
+        self._save_config()
+        self.destroy()
+
+
+def main() -> None:
+    enable_dpi_awareness()
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
