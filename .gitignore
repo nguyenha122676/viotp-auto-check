@@ -3,6 +3,7 @@
 !.env.example
 config.json
 history.csv
+assets/invalid_banner_adb.png
 __pycache__/
 *.pyc
 .pytest_cache/

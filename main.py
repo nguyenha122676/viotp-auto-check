@@ -11,11 +11,20 @@ import re
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Callable
 
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
 import requests
 
+from adb_automation import (
+    AdbController,
+    AdbDevice,
+    crop_bgr_region,
+    find_default_adb_path,
+)
 from desktop_automation import (
     BannerDetector,
     DetectionResult,
@@ -37,6 +46,7 @@ ENV_PATH = APP_DIR / ".env"
 CONFIG_PATH = APP_DIR / "config.json"
 HISTORY_PATH = APP_DIR / "history.csv"
 DEFAULT_TEMPLATE_PATH = APP_DIR / "assets" / "invalid_banner.png"
+ADB_TEMPLATE_PATH = APP_DIR / "assets" / "invalid_banner_adb.png"
 DEFAULT_TEST_PHONES = "0900000001, 0900000002"
 
 FATAL_ERROR_CODES = {
@@ -49,6 +59,7 @@ FATAL_ERROR_CODES = {
 }
 
 RUNNING_STATUS_TEXT = "Đang chạy (F8 hoặc đưa chuột góc trên-trái để dừng)"
+RUNNING_STATUS_ADB_TEXT = "Đang chạy ngầm ADB (F8 để dừng — dùng laptop bình thường)"
 
 
 def decide_rent_error_action(
@@ -226,29 +237,154 @@ class ScreenPickerOverlay(tk.Toplevel):
         self.on_done((x1, y1, x2, y2))
 
 
+class AdbScreenPickerDialog(tk.Toplevel):
+    """Pick a point or drag an ROI directly on an Android ADB screenshot."""
+
+    def __init__(
+        self,
+        master: tk.Tk,
+        screen_bgr: np.ndarray,
+        mode: str,
+        prompt: str,
+        on_done: Callable[[tuple[int, ...] | None], None],
+    ) -> None:
+        super().__init__(master)
+        self.mode = mode
+        self.on_done = on_done
+        self._start: tuple[int, int] | None = None
+        self._rect_id: int | None = None
+
+        src_h, src_w = screen_bgr.shape[:2]
+        self.src_w = src_w
+        self.src_h = src_h
+        self.scale = min(1.0, 900.0 / max(1, src_w), 720.0 / max(1, src_h))
+        disp_w = max(1, int(round(src_w * self.scale)))
+        disp_h = max(1, int(round(src_h * self.scale)))
+
+        rgb = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        if self.scale < 1.0:
+            pil_img = pil_img.resize((disp_w, disp_h), Image.Resampling.LANCZOS)
+        self._photo = ImageTk.PhotoImage(pil_img)
+
+        self.title(f"Chọn trên màn hình Android ({src_w}x{src_h})")
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+
+        ttk.Label(
+            self,
+            text=f"{prompt}  (ESC để hủy)",
+            font=("Segoe UI", 10, "bold"),
+            padding=(8, 6),
+        ).pack(fill="x")
+
+        self.canvas = tk.Canvas(
+            self, width=disp_w, height=disp_h, cursor="crosshair", highlightthickness=0
+        )
+        self.canvas.pack()
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+
+        self.bind("<Escape>", self._cancel)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        if mode == "region":
+            self.canvas.bind("<B1-Motion>", self._on_drag)
+            self.canvas.bind("<ButtonRelease-1>", self._on_release)
+
+        self.focus_force()
+        self.grab_set()
+
+    def _to_android_xy(self, dx: int, dy: int) -> tuple[int, int]:
+        ax = int(round(dx / self.scale))
+        ay = int(round(dy / self.scale))
+        return (
+            max(0, min(self.src_w - 1, ax)),
+            max(0, min(self.src_h - 1, ay)),
+        )
+
+    def _cancel(self, _event: tk.Event | None = None) -> None:
+        self.grab_release()
+        self.destroy()
+        self.on_done(None)
+
+    def _on_press(self, event: tk.Event) -> None:
+        if self.mode == "point":
+            ax, ay = self._to_android_xy(event.x, event.y)
+            self.grab_release()
+            self.destroy()
+            self.on_done((ax, ay))
+            return
+
+        self._start = (event.x, event.y)
+        if self._rect_id is not None:
+            self.canvas.delete(self._rect_id)
+        self._rect_id = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline="#FF2E2E", width=3
+        )
+
+    def _on_drag(self, event: tk.Event) -> None:
+        if self._rect_id is None or self._start is None:
+            return
+        self.canvas.coords(self._rect_id, self._start[0], self._start[1], event.x, event.y)
+
+    def _on_release(self, event: tk.Event) -> None:
+        if self._start is None:
+            return
+        x1, y1 = self._to_android_xy(self._start[0], self._start[1])
+        x2, y2 = self._to_android_xy(event.x, event.y)
+        ax1, ax2 = min(x1, x2), max(x1, x2)
+        ay1, ay2 = min(y1, y2), max(y1, y2)
+        self.grab_release()
+        self.destroy()
+        if (ax2 - ax1) < 10 or (ay2 - ay1) < 10:
+            messagebox.showwarning("Vùng quá nhỏ", "Vui lòng kéo chọn vùng tối thiểu 10x10 pixel.")
+            self.on_done(None)
+            return
+        self.on_done((ax1, ay1, ax2, ay2))
+
+
 class App(tk.Tk):
     """Main desktop automation GUI for ViOTP phone verification."""
 
     def __init__(self) -> None:
         super().__init__()
         self.title("ViOTP Auto Check SĐT")
-        self.geometry("820x780")
-        self.minsize(760, 700)
+        self.geometry("860x850")
+        self.minsize(780, 750)
 
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._services: list[dict] = []
+        self._adb_devices: list[AdbDevice] = []
         self._token_visible = False
         self._attempts = 0
         self._last_valid_rental_id: int | None = None
+        self._active_coord_mode = "desktop"
+        self._desktop_coords: dict = {
+            "phone_x": "0",
+            "phone_y": "0",
+            "check_x": "0",
+            "check_y": "0",
+            "use_check_click": False,
+            "roi": None,
+        }
+        self._adb_coords: dict = {
+            "phone_x": "0",
+            "phone_y": "0",
+            "check_x": "0",
+            "check_y": "0",
+            "use_check_click": False,
+            "roi": None,
+        }
 
         self._build_vars()
         self._build_ui()
         self._load_config()
+        self._apply_mode_ui_state()
         self._update_template_label()
-        if not is_running_as_admin():
+        if self.var_mode.get() == "desktop" and not is_running_as_admin():
             self._log(
-                "Lưu ý: Tool đang chạy quyền thường. Nếu dùng với LDPlayer/giả lập (chạy quyền Admin), hãy chạy bằng run_admin.bat (Run as administrator) để gửi được phím Ctrl+A / Ctrl+V."
+                "Lưu ý: Tool đang chạy quyền thường. Nếu dùng với LDPlayer/giả lập chế độ Desktop, hãy chạy bằng run_admin.bat — hoặc chuyển sang chế độ 'ADB (Chạy ngầm)' để vừa chạy vừa dùng laptop."
             )
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -259,6 +395,12 @@ class App(tk.Tk):
         self.var_carriers = tk.StringVar()
         self.var_include_prefixes = tk.StringVar()
         self.var_exclude_prefixes = tk.StringVar()
+
+        self.var_mode = tk.StringVar(value="desktop")
+        self.var_adb_path = tk.StringVar(value=find_default_adb_path())
+        self.var_adb_serial = tk.StringVar()
+        self.var_adb_port = tk.StringVar(value="5044")
+        self.var_adb_device_display = tk.StringVar()
 
         self.var_phone_x = tk.StringVar(value="0")
         self.var_phone_y = tk.StringVar(value="0")
@@ -345,29 +487,71 @@ class App(tk.Tk):
 
         # --- Khung 2: Tọa độ & Nhận diện cửa sổ đích ---
         f_ui = ttk.LabelFrame(
-            container, text="2. Tọa độ & Nhận diện cửa sổ đích", padding=8
+            container, text="2. Chế độ điều khiển, Tọa độ & Nhận diện", padding=8
         )
         f_ui.pack(fill="x", **pad)
         f_ui.columnconfigure(5, weight=1)
 
-        ttk.Label(f_ui, text="Ô nhập SĐT (X, Y):").grid(
-            row=0, column=0, sticky="w", padx=4, pady=3
+        mode_row = ttk.Frame(f_ui)
+        mode_row.grid(row=0, column=0, columnspan=6, sticky="ew", padx=4, pady=(0, 4))
+        ttk.Label(mode_row, text="Chế độ:").pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(
+            mode_row,
+            text="Desktop (Click màn hình)",
+            value="desktop",
+            variable=self.var_mode,
+            command=self._on_mode_changed,
+        ).pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(
+            mode_row,
+            text="ADB (Chạy ngầm — vừa chạy vừa dùng laptop)",
+            value="adb",
+            variable=self.var_mode,
+            command=self._on_mode_changed,
+        ).pack(side="left")
+
+        self.adb_frame = ttk.Frame(f_ui)
+        self.adb_frame.grid(row=1, column=0, columnspan=6, sticky="ew", padx=4, pady=(0, 6))
+        self.adb_frame.columnconfigure(1, weight=1)
+        self.adb_frame.columnconfigure(4, weight=1)
+
+        ttk.Label(self.adb_frame, text="adb.exe:").grid(row=0, column=0, sticky="w", padx=(0, 4))
+        self.entry_adb_path = ttk.Entry(self.adb_frame, textvariable=self.var_adb_path)
+        self.entry_adb_path.grid(row=0, column=1, sticky="ew")
+        self.btn_browse_adb = ttk.Button(
+            self.adb_frame, text="Chọn...", width=7, command=self._browse_adb_path
         )
-        ttk.Entry(f_ui, textvariable=self.var_phone_x, width=7).grid(row=0, column=1, padx=2)
-        ttk.Entry(f_ui, textvariable=self.var_phone_y, width=7).grid(row=0, column=2, padx=2)
+        self.btn_browse_adb.grid(row=0, column=2, padx=(4, 10))
+
+        ttk.Label(self.adb_frame, text="Thiết bị:").grid(row=0, column=3, sticky="w", padx=(0, 4))
+        self.combo_adb_device = ttk.Combobox(
+            self.adb_frame, textvariable=self.var_adb_device_display, state="readonly"
+        )
+        self.combo_adb_device.grid(row=0, column=4, sticky="ew")
+        self.combo_adb_device.bind("<<ComboboxSelected>>", self._on_adb_device_selected)
+        self.btn_scan_adb = ttk.Button(
+            self.adb_frame, text="Quét thiết bị (5044/5037)", command=self._scan_adb_devices
+        )
+        self.btn_scan_adb.grid(row=0, column=5, padx=(6, 0))
+
+        ttk.Label(f_ui, text="Ô nhập SĐT (X, Y):").grid(
+            row=2, column=0, sticky="w", padx=4, pady=3
+        )
+        ttk.Entry(f_ui, textvariable=self.var_phone_x, width=7).grid(row=2, column=1, padx=2)
+        ttk.Entry(f_ui, textvariable=self.var_phone_y, width=7).grid(row=2, column=2, padx=2)
         ttk.Button(
             f_ui,
             text="Chọn điểm",
             command=lambda: self._pick_point("phone"),
-        ).grid(row=0, column=3, padx=6)
+        ).grid(row=2, column=3, padx=6, sticky="w")
 
         ttk.Label(f_ui, text="Click Kiểm tra / ra ngoài (X, Y):").grid(
-            row=1, column=0, sticky="w", padx=4, pady=3
+            row=3, column=0, sticky="w", padx=4, pady=3
         )
-        ttk.Entry(f_ui, textvariable=self.var_check_x, width=7).grid(row=1, column=1, padx=2)
-        ttk.Entry(f_ui, textvariable=self.var_check_y, width=7).grid(row=1, column=2, padx=2)
+        ttk.Entry(f_ui, textvariable=self.var_check_x, width=7).grid(row=3, column=1, padx=2)
+        ttk.Entry(f_ui, textvariable=self.var_check_y, width=7).grid(row=3, column=2, padx=2)
         check_btns = ttk.Frame(f_ui)
-        check_btns.grid(row=1, column=3, sticky="w", padx=6)
+        check_btns.grid(row=3, column=3, sticky="w", padx=6)
         ttk.Button(
             check_btns,
             text="Chọn điểm",
@@ -380,17 +564,17 @@ class App(tk.Tk):
         ).pack(side="left", padx=(6, 0))
 
         ttk.Button(f_ui, text="Test dán thử SĐT", command=self._test_paste).grid(
-            row=0, column=4, rowspan=2, padx=8, sticky="ns"
+            row=2, column=4, rowspan=2, padx=8, sticky="ns"
         )
 
         ttk.Label(f_ui, text="Vùng kết quả (ROI):").grid(
-            row=2, column=0, sticky="w", padx=4, pady=3
+            row=4, column=0, sticky="w", padx=4, pady=3
         )
         ttk.Label(f_ui, textvariable=self.var_roi_text).grid(
-            row=2, column=1, columnspan=2, sticky="w", padx=4
+            row=4, column=1, columnspan=2, sticky="w", padx=4
         )
         roi_btns = ttk.Frame(f_ui)
-        roi_btns.grid(row=2, column=3, columnspan=3, sticky="w", padx=4, pady=3)
+        roi_btns.grid(row=4, column=3, columnspan=3, sticky="w", padx=4, pady=3)
         ttk.Button(roi_btns, text="Khoanh vùng", command=self._pick_roi).pack(
             side="left", padx=(0, 6)
         )
@@ -401,13 +585,13 @@ class App(tk.Tk):
         ).pack(side="left")
 
         ttk.Label(f_ui, text="Ảnh mẫu báo lỗi:").grid(
-            row=3, column=0, sticky="w", padx=4, pady=3
+            row=5, column=0, sticky="w", padx=4, pady=3
         )
         ttk.Label(f_ui, textvariable=self.var_template_status).grid(
-            row=3, column=1, columnspan=2, sticky="w", padx=4
+            row=5, column=1, columnspan=2, sticky="w", padx=4
         )
         tpl_btns = ttk.Frame(f_ui)
-        tpl_btns.grid(row=3, column=3, columnspan=3, sticky="w", padx=4, pady=3)
+        tpl_btns.grid(row=5, column=3, columnspan=3, sticky="w", padx=4, pady=3)
         ttk.Button(
             tpl_btns, text="Chụp lại ảnh mẫu lỗi", command=self._recapture_template
         ).pack(side="left", padx=(0, 6))
@@ -567,11 +751,134 @@ class App(tk.Tk):
         self.entry_token.configure(show="" if self._token_visible else "*")
         self.btn_toggle_tok.configure(text="Ẩn" if self._token_visible else "Hiện")
 
+    def _active_template_path(self) -> Path:
+        if self.var_mode.get() == "adb" and ADB_TEMPLATE_PATH.exists():
+            return ADB_TEMPLATE_PATH
+        return DEFAULT_TEMPLATE_PATH
+
     def _update_template_label(self) -> None:
-        if DEFAULT_TEMPLATE_PATH.exists():
-            self.var_template_status.set(f"Sẵn sàng ({DEFAULT_TEMPLATE_PATH.name})")
+        tpl_path = self._active_template_path()
+        if tpl_path.exists():
+            self.var_template_status.set(f"Sẵn sàng ({tpl_path.name})")
         else:
             self.var_template_status.set("Chưa có ảnh mẫu!")
+
+    def _sync_coords_to_store(self, mode: str) -> None:
+        store = self._adb_coords if mode == "adb" else self._desktop_coords
+        store["phone_x"] = self.var_phone_x.get().strip()
+        store["phone_y"] = self.var_phone_y.get().strip()
+        store["check_x"] = self.var_check_x.get().strip()
+        store["check_y"] = self.var_check_y.get().strip()
+        store["use_check_click"] = bool(self.var_use_check_click.get())
+        store["roi"] = list(self.roi) if self.roi else None
+
+    def _load_coords_from_store(self, mode: str) -> None:
+        store = self._adb_coords if mode == "adb" else self._desktop_coords
+        self.var_phone_x.set(str(store.get("phone_x", "0")))
+        self.var_phone_y.set(str(store.get("phone_y", "0")))
+        self.var_check_x.set(str(store.get("check_x", "0")))
+        self.var_check_y.set(str(store.get("check_y", "0")))
+        self.var_use_check_click.set(bool(store.get("use_check_click", False)))
+        roi_val = store.get("roi")
+        self.roi = list(roi_val) if isinstance(roi_val, list) and len(roi_val) == 4 else None
+        self._update_roi_label()
+
+    def _apply_mode_ui_state(self) -> None:
+        is_adb = self.var_mode.get() == "adb"
+        state = "normal" if is_adb else "disabled"
+        self.entry_adb_path.configure(state=state)
+        self.btn_browse_adb.configure(state=state)
+        self.btn_scan_adb.configure(state=state)
+        self.combo_adb_device.configure(state="readonly" if is_adb else "disabled")
+
+    def _on_mode_changed(self) -> None:
+        new_mode = self.var_mode.get()
+        if new_mode != self._active_coord_mode:
+            self._sync_coords_to_store(self._active_coord_mode)
+            self._active_coord_mode = new_mode
+            self._load_coords_from_store(new_mode)
+        self._apply_mode_ui_state()
+        self._update_template_label()
+        self._save_config()
+        if new_mode == "adb" and not self.var_adb_serial.get().strip():
+            self._scan_adb_devices()
+
+    def _browse_adb_path(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Chọn file adb.exe",
+            filetypes=[("ADB Executable", "adb.exe"), ("Executable", "*.exe"), ("All", "*.*")],
+        )
+        if chosen:
+            self.var_adb_path.set(chosen)
+            self._save_config()
+
+    def _on_adb_device_selected(self, _event: tk.Event) -> None:
+        idx = self.combo_adb_device.current()
+        if 0 <= idx < len(self._adb_devices):
+            dev = self._adb_devices[idx]
+            self.var_adb_serial.set(dev.serial)
+            self.var_adb_port.set(str(dev.port))
+            self._save_config()
+
+    def _scan_adb_devices(self) -> None:
+        adb_path = self.var_adb_path.get().strip() or find_default_adb_path()
+        self.var_adb_path.set(adb_path)
+        self.btn_scan_adb.configure(state="disabled")
+        self._log("Đang quét thiết bị ADB trên cổng 5044 (APKStart) và 5037 (LDPlayer/USB)...")
+
+        def _task() -> None:
+            devices = AdbController.discover_devices(adb_path)
+
+            def _apply() -> None:
+                self._adb_devices = devices
+                labels = [d.label for d in devices]
+                self.combo_adb_device["values"] = labels
+                self._apply_mode_ui_state()
+                if not devices:
+                    self._log(
+                        "Không thấy thiết bị ADB nào đang chạy. Hãy mở máy ảo APKStart (hoặc LDPlayer bật Gỡ lỗi ADB) rồi bấm Quét lại."
+                    )
+                    return
+
+                cur_serial = self.var_adb_serial.get().strip()
+                cur_port = self.var_adb_port.get().strip()
+                match_idx = next(
+                    (
+                        i
+                        for i, d in enumerate(devices)
+                        if d.serial == cur_serial and str(d.port) == cur_port
+                    ),
+                    None,
+                )
+                if match_idx is None:
+                    match_idx = next(
+                        (i for i, d in enumerate(devices) if d.state == "device"), 0
+                    )
+                chosen = devices[match_idx]
+                self.var_adb_device_display.set(chosen.label)
+                self.var_adb_serial.set(chosen.serial)
+                self.var_adb_port.set(str(chosen.port))
+                self._save_config()
+                self._log(f"Đã tìm thấy {len(devices)} thiết bị ADB. Đang chọn: {chosen.label}")
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_task, daemon=True).start()
+
+    def _build_adb_controller(self) -> AdbController | None:
+        adb_path = self.var_adb_path.get().strip() or find_default_adb_path()
+        serial = self.var_adb_serial.get().strip()
+        if not serial:
+            messagebox.showwarning(
+                "Chưa chọn thiết bị ADB",
+                "Hãy mở máy ảo Android rồi bấm 'Quét thiết bị (5044/5037)' để chọn thiết bị.",
+            )
+            return None
+        try:
+            port = int(self.var_adb_port.get().strip() or "5044")
+        except ValueError:
+            port = 5044
+        return AdbController(adb_path=adb_path, serial=serial, server_port=port)
 
     def _update_roi_label(self) -> None:
         if self.roi and len(self.roi) == 4:
@@ -597,13 +904,40 @@ class App(tk.Tk):
         self.var_carriers.set(str(cfg.get("carriers", "")))
         self.var_include_prefixes.set(str(cfg.get("include_prefixes", "")))
         self.var_exclude_prefixes.set(str(cfg.get("exclude_prefixes", "")))
-        self.var_phone_x.set(str(cfg.get("phone_x", "0")))
-        self.var_phone_y.set(str(cfg.get("phone_y", "0")))
-        self.var_check_x.set(str(cfg.get("check_x", "0")))
-        self.var_check_y.set(str(cfg.get("check_y", "0")))
-        self.var_use_check_click.set(bool(cfg.get("use_check_click", False)))
-        self.roi = cfg.get("roi")
-        self._update_roi_label()
+
+        self._desktop_coords = {
+            "phone_x": str(cfg.get("phone_x", "0")),
+            "phone_y": str(cfg.get("phone_y", "0")),
+            "check_x": str(cfg.get("check_x", "0")),
+            "check_y": str(cfg.get("check_y", "0")),
+            "use_check_click": bool(cfg.get("use_check_click", False)),
+            "roi": cfg.get("roi"),
+        }
+        self._adb_coords = {
+            "phone_x": str(cfg.get("adb_phone_x", "0")),
+            "phone_y": str(cfg.get("adb_phone_y", "0")),
+            "check_x": str(cfg.get("adb_check_x", "0")),
+            "check_y": str(cfg.get("adb_check_y", "0")),
+            "use_check_click": bool(cfg.get("adb_use_check_click", False)),
+            "roi": cfg.get("adb_roi"),
+        }
+
+        mode = str(cfg.get("mode", "desktop"))
+        if mode not in ("desktop", "adb"):
+            mode = "desktop"
+        self.var_mode.set(mode)
+        self._active_coord_mode = mode
+        self._load_coords_from_store(mode)
+
+        if cfg.get("adb_path"):
+            self.var_adb_path.set(str(cfg.get("adb_path")))
+        self.var_adb_serial.set(str(cfg.get("adb_serial", "")))
+        self.var_adb_port.set(str(cfg.get("adb_port", "5044")))
+        if self.var_adb_serial.get():
+            self.var_adb_device_display.set(
+                f"{self.var_adb_serial.get()} | port {self.var_adb_port.get()}"
+            )
+
         self.var_wait_after_click.set(str(cfg.get("wait_after_click", "2.5")))
         self.var_min_rent_interval.set(str(cfg.get("min_rent_interval", "3.2")))
         self.var_waiting_limit_sleep.set(str(cfg.get("waiting_limit_sleep", "15.0")))
@@ -614,17 +948,28 @@ class App(tk.Tk):
 
     def _save_config(self) -> None:
         save_env_token(self.var_token.get().strip())
+        self._sync_coords_to_store(self.var_mode.get())
         cfg = {
+            "mode": self.var_mode.get(),
+            "adb_path": self.var_adb_path.get().strip(),
+            "adb_serial": self.var_adb_serial.get().strip(),
+            "adb_port": self.var_adb_port.get().strip(),
             "service_id": self.var_service_id.get().strip(),
             "carriers": self.var_carriers.get().strip(),
             "include_prefixes": self.var_include_prefixes.get().strip(),
             "exclude_prefixes": self.var_exclude_prefixes.get().strip(),
-            "phone_x": self.var_phone_x.get().strip(),
-            "phone_y": self.var_phone_y.get().strip(),
-            "check_x": self.var_check_x.get().strip(),
-            "check_y": self.var_check_y.get().strip(),
-            "use_check_click": bool(self.var_use_check_click.get()),
-            "roi": self.roi,
+            "phone_x": self._desktop_coords["phone_x"],
+            "phone_y": self._desktop_coords["phone_y"],
+            "check_x": self._desktop_coords["check_x"],
+            "check_y": self._desktop_coords["check_y"],
+            "use_check_click": self._desktop_coords["use_check_click"],
+            "roi": self._desktop_coords["roi"],
+            "adb_phone_x": self._adb_coords["phone_x"],
+            "adb_phone_y": self._adb_coords["phone_y"],
+            "adb_check_x": self._adb_coords["check_x"],
+            "adb_check_y": self._adb_coords["check_y"],
+            "adb_use_check_click": self._adb_coords["use_check_click"],
+            "adb_roi": self._adb_coords["roi"],
             "wait_after_click": self.var_wait_after_click.get().strip(),
             "min_rent_interval": self.var_min_rent_interval.get().strip(),
             "waiting_limit_sleep": self.var_waiting_limit_sleep.get().strip(),
@@ -730,12 +1075,60 @@ class App(tk.Tk):
         if " - " in val:
             self.var_service_id.set(val.split(" - ", 1)[0].strip())
 
+    def _open_adb_picker(
+        self,
+        mode: str,
+        prompt: str,
+        on_done: Callable[[tuple[int, ...] | None, np.ndarray | None], None],
+    ) -> None:
+        ctrl = self._build_adb_controller()
+        if ctrl is None:
+            return
+        self._log("Đang chụp màn hình Android qua ADB...")
+
+        def _task() -> None:
+            try:
+                bgr = ctrl.screencap_bgr()
+                self.after(
+                    0,
+                    lambda: AdbScreenPickerDialog(
+                        self, bgr, mode, prompt, lambda res: on_done(res, bgr)
+                    ),
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                self._log(f"Lỗi chụp màn hình ADB: {err_msg}")
+                self.after(0, lambda: messagebox.showerror("Lỗi ADB", err_msg))
+
+        threading.Thread(target=_task, daemon=True).start()
+
     def _pick_point(self, target: str) -> None:
         prompt = (
             "Click vào Ô NHẬP SĐT trên cửa sổ đích"
             if target == "phone"
-            else "Click vào NÚT KIỂM TRA trên cửa sổ đích"
+            else "Click vào điểm kiểm tra / ra ngoài trên cửa sổ đích"
         )
+
+        def _apply(res: tuple[int, ...] | None) -> None:
+            if res and len(res) == 2:
+                x, y = res
+                if target == "phone":
+                    self.var_phone_x.set(str(x))
+                    self.var_phone_y.set(str(y))
+                    self._log(f"Đã chọn tọa độ Ô nhập SĐT ({self.var_mode.get().upper()}): ({x}, {y})")
+                else:
+                    self.var_check_x.set(str(x))
+                    self.var_check_y.set(str(y))
+                    self.var_use_check_click.set(True)
+                    self._log(
+                        f"Đã chọn tọa độ click kiểm tra ({self.var_mode.get().upper()}): ({x}, {y})"
+                    )
+                self._save_config()
+
+        if self.var_mode.get() == "adb":
+            self._open_adb_picker("point", prompt, lambda res, _bgr: _apply(res))
+            return
+
         self.withdraw()
         self.update_idletasks()
         time.sleep(0.2)
@@ -743,22 +1136,24 @@ class App(tk.Tk):
         def _done(res: tuple[int, ...] | None) -> None:
             self.deiconify()
             self.lift()
-            if res and len(res) == 2:
-                x, y = res
-                if target == "phone":
-                    self.var_phone_x.set(str(x))
-                    self.var_phone_y.set(str(y))
-                    self._log(f"Đã chọn tọa độ Ô nhập SĐT: ({x}, {y})")
-                else:
-                    self.var_check_x.set(str(x))
-                    self.var_check_y.set(str(y))
-                    self.var_use_check_click.set(True)
-                    self._log(f"Đã chọn tọa độ click kiểm tra / ra ngoài: ({x}, {y})")
-                self._save_config()
+            _apply(res)
 
         ScreenPickerOverlay(self, "point", prompt, _done)
 
     def _pick_roi(self) -> None:
+        if self.var_mode.get() == "adb":
+            def _adb_done(res: tuple[int, ...] | None, _bgr: np.ndarray | None) -> None:
+                if res and len(res) == 4:
+                    self.roi = list(res)
+                    self._update_roi_label()
+                    self._save_config()
+                    self._log(f"Đã đặt vùng ROI kết quả (ADB): {self.roi}")
+
+            self._open_adb_picker(
+                "region", "Kéo chuột khoanh vùng nơi hiện thông báo kết quả", _adb_done
+            )
+            return
+
         self.withdraw()
         self.update_idletasks()
         time.sleep(0.2)
@@ -783,6 +1178,24 @@ class App(tk.Tk):
         self._log("Đã chuyển sang quét toàn màn hình.")
 
     def _recapture_template(self) -> None:
+        if self.var_mode.get() == "adb":
+            def _adb_done(res: tuple[int, ...] | None, bgr: np.ndarray | None) -> None:
+                if res and len(res) == 4 and bgr is not None:
+                    x1, y1, x2, y2 = res
+                    crop = bgr[y1:y2, x1:x2]
+                    ADB_TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                    Image.fromarray(rgb).save(ADB_TEMPLATE_PATH)
+                    self._update_template_label()
+                    self._log(f"Đã lưu ảnh mẫu ADB mới: {ADB_TEMPLATE_PATH}")
+
+            self._open_adb_picker(
+                "region",
+                "Kéo chuột khoanh đúng khung thông báo 'Không tìm thấy người dùng'",
+                _adb_done,
+            )
+            return
+
         self.withdraw()
         self.update_idletasks()
         time.sleep(0.2)
@@ -793,11 +1206,7 @@ class App(tk.Tk):
                 try:
                     bgr = capture_screen_bgr(tuple(res))  # type: ignore[arg-type]
                     DEFAULT_TEMPLATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-                    import cv2
-
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                    from PIL import Image
-
                     Image.fromarray(rgb).save(DEFAULT_TEMPLATE_PATH)
                     self._update_template_label()
                     self._log(f"Đã lưu ảnh mẫu mới: {DEFAULT_TEMPLATE_PATH}")
@@ -811,7 +1220,8 @@ class App(tk.Tk):
         )
 
     def _test_detect(self) -> None:
-        if not DEFAULT_TEMPLATE_PATH.exists():
+        tpl_path = self._active_template_path()
+        if not tpl_path.exists():
             messagebox.showwarning("Thiếu ảnh mẫu", "Không tìm thấy ảnh mẫu báo lỗi.")
             return
         try:
@@ -820,13 +1230,44 @@ class App(tk.Tk):
             messagebox.showwarning("Sai tham số", "Ngưỡng khớp lỗi phải là số (vd 0.78).")
             return
 
+        region = tuple(self.roi) if self.roi and len(self.roi) == 4 else None
+        if self.var_mode.get() == "adb":
+            ctrl = self._build_adb_controller()
+            if ctrl is None:
+                return
+            self._log("Đang chụp và kiểm tra nhận diện qua ADB...")
+
+            def _task() -> None:
+                try:
+                    scr = crop_bgr_region(ctrl.screencap_bgr(), region, pad=40)  # type: ignore[arg-type]
+                    res = BannerDetector(tpl_path).detect(scr, threshold=threshold)
+                    verdict = (
+                        "KHÔNG HỢP LỆ (phát hiện banner lỗi)"
+                        if res.is_invalid
+                        else "HỢP LỆ (không thấy banner lỗi)"
+                    )
+                    msg = (
+                        f"Kết quả: {verdict}\n"
+                        f"Score: {res.score:.3f} (ngưỡng: {threshold:.2f}, scale: {res.scale:.2f})"
+                    )
+                    self._log(
+                        f"Test nhận diện ADB -> {verdict} | score={res.score:.3f}, scale={res.scale:.2f}"
+                    )
+                    self.after(0, lambda: messagebox.showinfo("Test nhận diện (ADB)", msg))
+                except Exception as exc:
+                    err_msg = str(exc)
+                    self._log(f"Lỗi test nhận diện ADB: {err_msg}")
+                    self.after(0, lambda: messagebox.showerror("Lỗi ADB", err_msg))
+
+            threading.Thread(target=_task, daemon=True).start()
+            return
+
         self.withdraw()
         self.update_idletasks()
         time.sleep(0.25)
         try:
-            region = tuple(self.roi) if self.roi and len(self.roi) == 4 else None
             scr = capture_screen_bgr(region, pad=40)  # type: ignore[arg-type]
-            detector = BannerDetector(DEFAULT_TEMPLATE_PATH)
+            detector = BannerDetector(tpl_path)
             res = detector.detect(scr, threshold=threshold)
         except Exception as exc:
             self.deiconify()
@@ -861,6 +1302,24 @@ class App(tk.Tk):
             return
 
         check_pos = (cx, cy) if use_check_click else None
+        if self.var_mode.get() == "adb":
+            ctrl = self._build_adb_controller()
+            if ctrl is None:
+                return
+            self._log("Test nhập thử số 0900000001 qua ADB...")
+
+            def _adb_paste() -> None:
+                try:
+                    ctrl.input_phone("0900000001", px, py, check_tap=check_pos)
+                    self._log("Đã gửi lệnh nhập 0900000001 qua ADB.")
+                except Exception as exc:
+                    err_msg = str(exc)
+                    self._log(f"Lỗi ADB test nhập: {err_msg}")
+                    self.after(0, lambda: messagebox.showerror("Lỗi ADB", err_msg))
+
+            threading.Thread(target=_adb_paste, daemon=True).start()
+            return
+
         use_typing = bool(self.var_use_typing.get())
         self._log("Test dán thử số 0900000001...")
         threading.Thread(
@@ -902,10 +1361,24 @@ class App(tk.Tk):
 
     # --- Loop Control ---
     def _collect_automation_params(self) -> dict | None:
-        if not DEFAULT_TEMPLATE_PATH.exists():
-            messagebox.showwarning("Thiếu ảnh mẫu", f"Không tìm thấy {DEFAULT_TEMPLATE_PATH}.")
+        mode = self.var_mode.get()
+        tpl_path = self._active_template_path()
+        if not tpl_path.exists():
+            messagebox.showwarning("Thiếu ảnh mẫu", f"Không tìm thấy {tpl_path}.")
             return None
 
+        adb_path = self.var_adb_path.get().strip() or find_default_adb_path()
+        adb_serial = self.var_adb_serial.get().strip()
+        try:
+            adb_port = int(self.var_adb_port.get().strip() or "5044")
+        except ValueError:
+            adb_port = 5044
+        if mode == "adb" and not adb_serial:
+            messagebox.showwarning(
+                "Chưa chọn thiết bị ADB",
+                "Hãy mở máy ảo Android rồi bấm 'Quét thiết bị (5044/5037)' để chọn thiết bị.",
+            )
+            return None
 
         try:
             phone_pos = (int(self.var_phone_x.get()), int(self.var_phone_y.get()))
@@ -919,11 +1392,9 @@ class App(tk.Tk):
             messagebox.showwarning("Sai tham số", "Vui lòng kiểm tra lại tọa độ và các tham số số.")
             return None
 
-
         if phone_pos == (0, 0):
             messagebox.showwarning("Chưa chọn tọa độ", "Vui lòng chọn tọa độ Ô nhập SĐT.")
             return None
-
 
         use_check_click = bool(self.var_use_check_click.get())
         if use_check_click and check_coords == (0, 0):
@@ -933,8 +1404,12 @@ class App(tk.Tk):
             )
             return None
 
-
         return {
+            "mode": mode,
+            "template_path": tpl_path,
+            "adb_path": adb_path,
+            "adb_serial": adb_serial,
+            "adb_port": adb_port,
             "phone_pos": phone_pos,
             "check_pos": check_coords if use_check_click else None,
             "roi": tuple(self.roi) if self.roi and len(self.roi) == 4 else None,
@@ -954,7 +1429,10 @@ class App(tk.Tk):
         self.var_valid_phone.set("--")
         self.var_valid_id.set("--")
         self._last_valid_rental_id = None
-        self.var_status.set(f"Trạng thái: {RUNNING_STATUS_TEXT}")
+        status_text = (
+            RUNNING_STATUS_ADB_TEXT if self.var_mode.get() == "adb" else RUNNING_STATUS_TEXT
+        )
+        self.var_status.set(f"Trạng thái: {status_text}")
         self.btn_start.configure(state="disabled")
         self.btn_start_test.configure(state="disabled")
         self.btn_stop.configure(state="normal")
@@ -1021,7 +1499,11 @@ class App(tk.Tk):
         self.var_status.set("Trạng thái: Đang dừng...")
 
     def _sleep_interruptible(
-        self, seconds: float, status_prefix: str | None = None
+        self,
+        seconds: float,
+        status_prefix: str | None = None,
+        check_failsafe: bool = True,
+        running_text: str = RUNNING_STATUS_TEXT,
     ) -> bool:
         """Sleep up to `seconds`, returning False if stopped by user, F8, or failsafe."""
         deadline = time.monotonic() + seconds
@@ -1033,7 +1515,7 @@ class App(tk.Tk):
                 self._log("Đã nhấn F8 -> Dừng tool.")
                 self._stop_event.set()
                 return False
-            if is_failsafe_corner():
+            if check_failsafe and is_failsafe_corner():
                 self._log("Chuột ở góc trên-trái (failsafe) -> Dừng tool.")
                 self._stop_event.set()
                 return False
@@ -1047,7 +1529,7 @@ class App(tk.Tk):
                     self.after(0, lambda t=text: self.var_status.set(t))
             time.sleep(min(0.1, remaining))
         if status_prefix is not None and not self._stop_event.is_set():
-            self.after(0, lambda: self.var_status.set(f"Trạng thái: {RUNNING_STATUS_TEXT}"))
+            self.after(0, lambda: self.var_status.set(f"Trạng thái: {running_text}"))
         return True
 
     def _finish_worker(self, status_text: str) -> None:
@@ -1062,16 +1544,36 @@ class App(tk.Tk):
     def _paste_and_detect(
         self, phone: str, params: dict, detector: BannerDetector
     ) -> DetectionResult | None:
-        paste_phone_and_check(
-            phone,
-            params["phone_pos"],
-            params["check_pos"],
-            use_typing=params["use_typing"],
-        )
-        if not self._sleep_interruptible(params["wait_after_click"]):
-            return None
-
-        screen_bgr = capture_screen_bgr(params["roi"], pad=40)
+        is_adb = params["mode"] == "adb"
+        if is_adb:
+            ctrl = AdbController(
+                params["adb_path"],
+                serial=params["adb_serial"],
+                server_port=params["adb_port"],
+            )
+            ctrl.input_phone(
+                phone,
+                params["phone_pos"][0],
+                params["phone_pos"][1],
+                check_tap=params["check_pos"],
+            )
+            if not self._sleep_interruptible(
+                params["wait_after_click"],
+                check_failsafe=False,
+                running_text=RUNNING_STATUS_ADB_TEXT,
+            ):
+                return None
+            screen_bgr = crop_bgr_region(ctrl.screencap_bgr(), params["roi"], pad=40)
+        else:
+            paste_phone_and_check(
+                phone,
+                params["phone_pos"],
+                params["check_pos"],
+                use_typing=params["use_typing"],
+            )
+            if not self._sleep_interruptible(params["wait_after_click"]):
+                return None
+            screen_bgr = capture_screen_bgr(params["roi"], pad=40)
         return detector.detect(screen_bgr, threshold=params["threshold"])
 
     def _notify_found_valid(
@@ -1099,21 +1601,29 @@ class App(tk.Tk):
         self.after(0, _show)
 
     def _test_worker_loop(self, params: dict) -> None:
-        detector = BannerDetector(DEFAULT_TEMPLATE_PATH)
+        detector = BannerDetector(params["template_path"])
         phones: list[str] = params["test_phones"]
+        is_adb = params["mode"] == "adb"
+        running_text = RUNNING_STATUS_ADB_TEXT if is_adb else RUNNING_STATUS_TEXT
         final_status = "Đã dừng"
         last_score = 0.0
 
-        self._log(f"Bắt đầu CHẠY THỬ (không gọi API) với {len(phones)} số: {', '.join(phones)}")
+        self._log(
+            f"Bắt đầu CHẠY THỬ ({'ADB ngầm' if is_adb else 'Desktop'}, không gọi API) với {len(phones)} số: {', '.join(phones)}"
+        )
         try:
             def _check_one(phone: str) -> DetectionResult | None:
                 nonlocal last_score
-                if self._stop_event.is_set() or is_stop_key_pressed() or is_failsafe_corner():
+                if (
+                    self._stop_event.is_set()
+                    or is_stop_key_pressed()
+                    or (not is_adb and is_failsafe_corner())
+                ):
                     return None
 
                 self._attempts += 1
                 self.after(0, lambda a=self._attempts: self.var_attempts.set(f"Đã thử: {a}"))
-                self._log(f"[TEST #{self._attempts}] Thử dán số {phone}...")
+                self._log(f"[TEST #{self._attempts}] Thử nhập số {phone}...")
                 res = self._paste_and_detect(phone, params, detector)
                 if res is None:
                     return None
@@ -1125,7 +1635,9 @@ class App(tk.Tk):
                     self._log(
                         f"  -> KHÔNG HỢP LỆ (score={res.score:.3f}, scale={res.scale:.2f}) -> thử số tiếp"
                     )
-                    self._sleep_interruptible(0.5)
+                    self._sleep_interruptible(
+                        0.5, check_failsafe=not is_adb, running_text=running_text
+                    )
                 else:
                     self._log(
                         f">>> [TEST] TÌM THẤY SỐ HỢP LỆ: {phone} (score={res.score:.3f}) <<<"
@@ -1147,21 +1659,25 @@ class App(tk.Tk):
 
     def _worker_loop(self, params: dict) -> None:
         client = ViOTPClient(params["token"])
-        detector = BannerDetector(DEFAULT_TEMPLATE_PATH)
+        detector = BannerDetector(params["template_path"])
+        is_adb = params["mode"] == "adb"
+        running_text = RUNNING_STATUS_ADB_TEXT if is_adb else RUNNING_STATUS_TEXT
         last_rent_ts = 0.0
         final_status = "Đã dừng"
 
-        self._log("Bắt đầu vòng lặp thuê số & kiểm tra...")
+        self._log(f"Bắt đầu vòng lặp thuê số & kiểm tra ({'ADB ngầm' if is_adb else 'Desktop'})...")
         try:
             while not self._stop_event.is_set():
-                if is_stop_key_pressed() or is_failsafe_corner():
+                if is_stop_key_pressed() or (not is_adb and is_failsafe_corner()):
                     self._log("Phát hiện tín hiệu dừng khẩn cấp.")
                     break
 
                 elapsed = time.monotonic() - last_rent_ts
                 remaining = params["min_rent_interval"] - elapsed
                 if remaining > 0 and last_rent_ts > 0:
-                    if not self._sleep_interruptible(remaining):
+                    if not self._sleep_interruptible(
+                        remaining, check_failsafe=not is_adb, running_text=running_text
+                    ):
                         break
 
                 try:
@@ -1194,12 +1710,19 @@ class App(tk.Tk):
                         countdown_prefix = "Hết tiền - chờ hoàn tiền"
                     elif err.code == "waiting_limit":
                         countdown_prefix = "Chờ waiting_limit"
-                    if not self._sleep_interruptible(wait_s, status_prefix=countdown_prefix):
+                    if not self._sleep_interruptible(
+                        wait_s,
+                        status_prefix=countdown_prefix,
+                        check_failsafe=not is_adb,
+                        running_text=running_text,
+                    ):
                         break
                     continue
                 except requests.RequestException as exc:
                     self._log(f"Lỗi mạng: {exc}. Thử lại sau 5s...")
-                    if not self._sleep_interruptible(5.0):
+                    if not self._sleep_interruptible(
+                        5.0, check_failsafe=not is_adb, running_text=running_text
+                    ):
                         break
                     continue
 

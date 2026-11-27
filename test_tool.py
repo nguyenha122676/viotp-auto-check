@@ -447,3 +447,119 @@ class TestLDPlayerInputCompatibility:
 
     def test_deactivate_foreground_window_exists_and_safe(self) -> None:
         desktop_automation.deactivate_foreground_window()
+
+
+class TestAdbAutomation:
+    def test_parse_adb_devices_output(self) -> None:
+        import adb_automation
+
+        raw = (
+            "* daemon not running; starting now at tcp:5044\n"
+            "* daemon started successfully\n"
+            "List of devices attached\n"
+            "emulator-5554          device product:sdk_gphone64 model:Pixel_6 transport_id:1\n"
+            "127.0.0.1:5555         offline\n"
+        )
+        devices = adb_automation.parse_adb_devices_output(raw, port=5044)
+        assert len(devices) == 2
+        assert devices[0].serial == "emulator-5554"
+        assert devices[0].state == "device"
+        assert devices[0].model == "Pixel_6"
+        assert devices[0].port == 5044
+        assert devices[1].serial == "127.0.0.1:5555"
+        assert devices[1].state == "offline"
+
+    def test_parse_wm_size(self) -> None:
+        import adb_automation
+
+        assert adb_automation.parse_wm_size("Physical size: 720x1280\n") == (720, 1280)
+        assert (
+            adb_automation.parse_wm_size(
+                "Physical size: 1080x1920\nOverride size: 720x1280\n"
+            )
+            == (720, 1280)
+        )
+
+    def test_crop_bgr_region_pads_and_clamps(self) -> None:
+        import adb_automation
+
+        img = np.zeros((200, 300, 3), dtype=np.uint8)
+        full = adb_automation.crop_bgr_region(img, None, pad=40)
+        assert full.shape == (200, 300, 3)
+
+        cropped = adb_automation.crop_bgr_region(img, (10, 20, 100, 120), pad=40)
+        # x: max(0, 10-40)=0 .. min(300, 100+40)=140 -> width 140
+        # y: max(0, 20-40)=0 .. min(200, 120+40)=160 -> height 160
+        assert cropped.shape == (160, 140, 3)
+
+    def test_adb_input_phone_runs_tap_clear_text_without_desktop_input(
+        self, monkeypatch
+    ) -> None:
+        import adb_automation
+
+        calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), dict(kwargs.get("env", {}))))
+            res = MagicMock()
+            res.returncode = 0
+            res.stdout = ""
+            res.stderr = ""
+            return res
+
+        monkeypatch.setattr(adb_automation.subprocess, "run", fake_run)
+        monkeypatch.setattr(adb_automation.time, "sleep", lambda _s: None)
+
+        ctrl = adb_automation.AdbController(
+            "adb.exe", serial="emulator-5554", server_port=5044
+        )
+        ctrl.input_phone("0900000001", 360, 420, check_tap=None)
+
+        assert len(calls) == 3
+        assert all(env["ANDROID_ADB_SERVER_PORT"] == "5044" for _, env in calls)
+        assert calls[0][0] == ["adb.exe", "-s", "emulator-5554", "shell", "input", "tap", "360", "420"]
+        assert calls[1][0][:6] == ["adb.exe", "-s", "emulator-5554", "shell", "input", "keyevent"]
+        assert "123" in calls[1][0] and "67" in calls[1][0]
+        assert calls[2][0] == ["adb.exe", "-s", "emulator-5554", "shell", "input", "text", "0900000001"]
+
+        calls.clear()
+        ctrl.input_phone("0900000002", 360, 420, check_tap=(360, 800))
+        assert len(calls) == 4
+        assert calls[3][0] == ["adb.exe", "-s", "emulator-5554", "shell", "input", "tap", "360", "800"]
+
+    def test_adb_screencap_bgr_decodes_png(self, monkeypatch) -> None:
+        import adb_automation
+
+        png_bytes = ASSET_PATH.read_bytes()
+        expected_size = Image.open(ASSET_PATH).size
+
+        def fake_run(cmd, **kwargs):
+            res = MagicMock()
+            res.returncode = 0
+            res.stdout = png_bytes
+            res.stderr = b""
+            return res
+
+        monkeypatch.setattr(adb_automation.subprocess, "run", fake_run)
+        ctrl = adb_automation.AdbController("adb.exe", serial="emulator-5554", server_port=5044)
+        bgr = ctrl.screencap_bgr()
+        assert bgr.shape == (expected_size[1], expected_size[0], 3)
+
+    def test_banner_detector_matches_android_720p_scale(self) -> None:
+        detector = desktop_automation.BannerDetector(ASSET_PATH)
+        banner_bgr = cv2.cvtColor(
+            np.array(Image.open(ASSET_PATH).convert("RGB")), cv2.COLOR_RGB2BGR
+        )
+        bh, bw = banner_bgr.shape[:2]
+        scaled_banner = cv2.resize(
+            banner_bgr,
+            (int(round(bw * 1.6)), int(round(bh * 1.6))),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        canvas = np.full((1280, 720, 3), 248, dtype=np.uint8)
+        sh, sw = scaled_banner.shape[:2]
+        canvas[300 : 300 + sh, 40 : 40 + sw] = scaled_banner
+
+        res = detector.detect(canvas, threshold=0.78)
+        assert res.is_invalid is True
+        assert res.score >= 0.78

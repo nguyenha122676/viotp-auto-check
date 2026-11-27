@@ -10,6 +10,7 @@ Tool tự động thuê số điện thoại từ **ViOTP API v1**, dán vào c�
 * **Thao tác trực tiếp trên màn hình Windows:** Tự click ô nhập SĐT, nhấn `Ctrl+A` → `Ctrl+V` (hoặc gõ từng phím đối với giả lập không nhận paste), luôn chuẩn hóa SĐT Việt Nam có số `0` ở đầu (`09xxxxxxxx`).
 * **Nhận diện banner lỗi thông minh:** Dùng so mẫu màu đa tỉ lệ OpenCV (`BannerDetector`), tự mở rộng vùng quét ROI thêm `40px` về 4 phía để tránh bị cắt hụt viền khung thông báo.
 * **Tự dừng & báo khi gặp số hợp lệ:** Không thấy banner báo lỗi → dừng vòng lặp, tự động copy SĐT vào clipboard, phát âm báo và hiện popup kèm `Rental ID`. Hỗ trợ nút **Kiểm tra OTP** ngay trên giao diện nếu cần lấy mã.
+* **Hỗ trợ chạy ngầm 100% qua ADB (vừa chạy tool vừa dùng laptop):** Kết nối thẳng vào giả lập **APKStart (cổng `5044`)**, **LDPlayer (cổng `5037`)** hoặc điện thoại Android cắm USB; không chiếm chuột, không chiếm bàn phím, thu nhỏ hoặc che kín giả lập vẫn chạy bình thường.
 * **Xử lý giới hạn ViOTP an toàn:**
   * Tự nghỉ giữa các lần thuê (`>= 3.2s`) và tự chờ theo `Retry-After` khi gặp `too_many_requests`.
   * Tự nghỉ khi chạm `waiting_limit` (mặc định `15s`).
@@ -64,7 +65,16 @@ Tool tự động thuê số điện thoại từ **ViOTP API v1**, dán vào c�
    * Nếu muốn kiểm tra nhận diện ngay: mở app ở trạng thái đang hiện thông báo lỗi rồi bấm **Test nhận diện ngay**.
 4. Ở mục **4**, nhập các SĐT test vào ô **Chạy thử (Không gọi API)** (cách nhau bởi dấu phẩy) rồi bấm **CHẠY THỬ (NO API)**.
 
-### 2. Chạy thật với ViOTP API
+### 2. Chạy ngầm qua ADB (khuyên dùng nếu muốn vừa chạy tool vừa dùng laptop)
+1. Mở sẵn giả lập (**APKStart** hoặc **LDPlayer** bật *Gỡ lỗi ADB*) tới màn hình nhập SĐT.
+2. Ở mục **2. Tọa độ & Nhận diện cửa sổ đích**, chọn chế độ **`ADB (Chạy ngầm — vừa chạy vừa dùng laptop)`**.
+3. Đường dẫn `adb.exe` thường tự nhận sẵn (ví dụ `D:\Toolapp\apkstart\engine\platform-tools\adb.exe`), bấm **Quét thiết bị (5044/5037)** và chọn máy đang hiện `device` (APKStart dùng cổng **`5044`**, LDPlayer dùng cổng **`5037`**).
+4. Bấm **Chọn điểm** / **Khoanh vùng** ngay trên ảnh chụp màn hình Android hiện ra trong tool (lần đầu nên bấm thêm **Chụp lại ảnh mẫu lỗi** ngay trên ảnh Android để đạt `score ~ 1.0`).
+5. Bấm **CHẠY THỬ (NO API)** hoặc **BẮT ĐẦU** → sau đó bạn có thể thu nhỏ giả lập xuống và làm việc bình thường trên laptop. Tool chỉ phát chuông + hiện popup khi tìm thấy số hợp lệ (nhấn **F8** để dừng bất kỳ lúc nào).
+
+> **Quay lại bản Desktop cũ (nếu cần):** Phiên bản trước khi thêm ADB đã được gắn tag `v1.0-desktop` trên GitHub (`git checkout v1.0-desktop`).
+
+### 3. Chạy thật với ViOTP API
 1. Ở mục **1. Kết nối ViOTP**: kiểm tra **API Token** đã nạp từ `.env` (hoặc nhập mới) → bấm **Tải dịch vụ & Số dư**.
 2. Chọn **Dịch vụ** (hoặc nhập `Service ID`).
    * *Mẹo:* Nếu chỉ lọc tìm số hợp lệ và **không cần nhận OTP**, bạn nên chọn dịch vụ có giá rẻ nhất (trừ Zalo vì ViOTP không hỗ trợ Zalo qua API) để kiểm tra được nhiều số nhất trước khi phải chờ hoàn tiền.

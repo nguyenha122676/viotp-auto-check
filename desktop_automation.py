@@ -421,7 +421,27 @@ class DetectionResult:
 class BannerDetector:
     """Multi-scale OpenCV color template matcher for the invalid-user banner."""
 
-    SCALES = (0.75, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10, 1.20, 1.25, 1.50)
+    SCALES = (
+        0.50,
+        0.60,
+        0.70,
+        0.75,
+        0.85,
+        0.90,
+        0.95,
+        1.0,
+        1.05,
+        1.10,
+        1.20,
+        1.25,
+        1.40,
+        1.50,
+        1.60,
+        1.75,
+        2.00,
+        2.25,
+        2.50,
+    )
 
     def __init__(self, template_path: str | Path) -> None:
         self.template_path = Path(template_path)
