@@ -24,6 +24,7 @@ from desktop_automation import (
     get_cursor_pos,
     get_virtual_screen_bounds,
     is_failsafe_corner,
+    is_running_as_admin,
     is_stop_key_pressed,
     paste_phone_and_check,
     play_found_alert,
@@ -245,6 +246,10 @@ class App(tk.Tk):
         self._build_ui()
         self._load_config()
         self._update_template_label()
+        if not is_running_as_admin():
+            self._log(
+                "Lưu ý: Tool đang chạy quyền thường. Nếu dùng với LDPlayer/giả lập (chạy quyền Admin), hãy chạy bằng run_admin.bat (Run as administrator) để gửi được phím Ctrl+A / Ctrl+V."
+            )
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_vars(self) -> None:

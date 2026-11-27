@@ -256,7 +256,7 @@ class TestDryRunAndOptionalCheckClick:
         clicks: list[tuple[int, int]] = []
         monkeypatch.setattr(desktop_automation, "click_at", lambda x, y: clicks.append((x, y)))
         monkeypatch.setattr(desktop_automation, "send_hotkey_ctrl", lambda _vk: None)
-        monkeypatch.setattr(desktop_automation, "send_vk", lambda _vk: None)
+        monkeypatch.setattr(desktop_automation, "send_vk", lambda _vk, *_a, **_kw: None)
         monkeypatch.setattr(desktop_automation, "set_clipboard_text", lambda _txt: None)
         monkeypatch.setattr(desktop_automation.time, "sleep", lambda _s: None)
 
@@ -298,7 +298,7 @@ class TestDryRunAndOptionalCheckClick:
             desktop_automation, "send_hotkey_ctrl", lambda vk: events.append(("ctrl", vk))
         )
         monkeypatch.setattr(
-            desktop_automation, "send_vk", lambda vk: events.append(("vk", vk))
+            desktop_automation, "send_vk", lambda vk, *_a, **_kw: events.append(("vk", vk))
         )
         monkeypatch.setattr(
             desktop_automation, "type_unicode_text", lambda txt: events.append(("type", txt))
@@ -319,12 +319,16 @@ class TestDryRunAndOptionalCheckClick:
         desktop_automation.paste_phone_and_check(
             "0900000002", (100, 200), check_pos=None, use_typing=True
         )
-        assert events == [
-            ("click", 100, 200),
-            ("ctrl", desktop_automation.VK_A),
-            ("vk", desktop_automation.VK_BACK),
-            ("type", "0900000002"),
-        ]
+        assert events == (
+            [
+                ("click", 100, 200),
+                ("ctrl", desktop_automation.VK_A),
+                ("vk", desktop_automation.VK_BACK),
+                ("vk", desktop_automation.VK_END),
+            ]
+            + [("vk", desktop_automation.VK_BACK)] * 12
+            + [("type", "0900000002")]
+        )
 
 
 class TestTightRoiAndExpandRegion:
@@ -389,3 +393,49 @@ class TestEnvTokenStorage:
         env_file = tmp_path / ".env"
         env_file.write_text("VIOTP_API_TOKEN=\n", encoding="utf-8")
         assert app_main.load_env_token(env_file) == "from_os_env"
+
+
+class TestLDPlayerInputCompatibility:
+    def test_map_vk_to_scan_returns_hardware_scancodes(self) -> None:
+        assert desktop_automation._map_vk_to_scan(desktop_automation.VK_CONTROL) > 0
+        assert desktop_automation._map_vk_to_scan(desktop_automation.VK_A) > 0
+        assert desktop_automation._map_vk_to_scan(desktop_automation.VK_V) > 0
+        assert desktop_automation._map_vk_to_scan(ord("0")) > 0
+
+    def test_send_hotkey_ctrl_uses_scancodes_and_separate_events(self, monkeypatch) -> None:
+        sent_batches: list[list[tuple[int, int, int]]] = []
+        sleeps: list[float] = []
+
+        def fake_send(*inputs) -> None:
+            sent_batches.append(
+                [(inp.ki.wVk, inp.ki.wScan, inp.ki.dwFlags) for inp in inputs]
+            )
+
+        monkeypatch.setattr(desktop_automation, "_send_inputs", fake_send)
+        monkeypatch.setattr(desktop_automation.time, "sleep", lambda s: sleeps.append(s))
+
+        desktop_automation.send_hotkey_ctrl(desktop_automation.VK_A)
+        assert len(sent_batches) == 4
+        assert [batch[0][0] for batch in sent_batches] == [
+            desktop_automation.VK_CONTROL,
+            desktop_automation.VK_A,
+            desktop_automation.VK_A,
+            desktop_automation.VK_CONTROL,
+        ]
+        assert all(batch[0][1] > 0 for batch in sent_batches)
+        assert sent_batches[2][0][2] & desktop_automation.KEYEVENTF_KEYUP
+        assert sent_batches[3][0][2] & desktop_automation.KEYEVENTF_KEYUP
+        assert len(sleeps) >= 3
+
+    def test_type_unicode_text_uses_hardware_vk_for_digits(self, monkeypatch) -> None:
+        vks: list[int] = []
+        monkeypatch.setattr(
+            desktop_automation, "send_vk", lambda vk, *_a, **_kw: vks.append(vk)
+        )
+        monkeypatch.setattr(desktop_automation.time, "sleep", lambda _s: None)
+
+        desktop_automation.type_unicode_text("09")
+        assert vks == [ord("0"), ord("9")]
+
+    def test_is_running_as_admin_returns_bool(self) -> None:
+        assert isinstance(desktop_automation.is_running_as_admin(), bool)

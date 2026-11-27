@@ -95,8 +95,10 @@ Tool tự động thuê số điện thoại từ **ViOTP API v1**, dán vào c�
 
 ---
 
-## Xử lý sự cố thường gặp
+## Xử lý sự cố & Lưu ý khi dùng với LDPlayer / giả lập Android
 
-* **Không dán được số vào giả lập:** Tick ô **Gõ từng số thay vì dán (Ctrl+V)** ở mục 3.
+* **LDPlayer không nhận `Ctrl+A` / `Ctrl+V` hoặc không click được:**
+  1. **Chạy tool với quyền Administrator:** LDPlayer mặc định chạy dưới quyền Admin, nên Windows sẽ chặn app chạy quyền thường gửi phím/chuột vào LDPlayer. Hãy mở tool bằng file **`run_admin.bat`** (hoặc chuột phải vào `run.bat` → **Run as administrator**).
+  2. **Nếu vẫn không dán được `Ctrl+V` (hoặc LDPlayer chưa đồng bộ clipboard):** Tick vào ô **Gõ từng số thay vì dán (Ctrl+V)** ở mục 3 — tool sẽ tự xóa sạch số cũ và gõ phím số trực tiếp vào LDPlayer.
 * **Nhận diện sai trên độ phân giải / mức phóng to (DPI) khác:** Cho app hiện sẵn khung thông báo lỗi, bấm **Chụp lại ảnh mẫu lỗi** để cắt lại trực tiếp mẫu trên màn hình máy của bạn, sau đó bấm **Test nhận diện ngay** để kiểm tra `score`.
 * **App phản hồi chậm chưa kịp hiện thông báo:** Tăng **Chờ sau khi dán SĐT (s)** từ `2.5` lên `3.5` hoặc `4.0`.

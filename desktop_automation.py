@@ -27,9 +27,12 @@ KEYEVENTF_UNICODE = 0x0004
 
 VK_BACK = 0x08
 VK_CONTROL = 0x11
+VK_END = 0x23
 VK_F8 = 0x77
 VK_A = 0x41
 VK_V = 0x56
+
+MAPVK_VK_TO_VSC = 0
 
 GMEM_MOVEABLE = 0x0002
 CF_UNICODETEXT = 13
@@ -106,6 +109,9 @@ _user32.GetAsyncKeyState.restype = ctypes.c_short
 
 _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 _user32.SendInput.restype = wintypes.UINT
+
+_user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+_user32.MapVirtualKeyW.restype = wintypes.UINT
 
 _user32.OpenClipboard.argtypes = [wintypes.HWND]
 _user32.OpenClipboard.restype = wintypes.BOOL
@@ -209,6 +215,19 @@ def set_clipboard_text(text: str) -> None:
         _user32.CloseClipboard()
 
 
+def _map_vk_to_scan(vk: int) -> int:
+    """Return hardware scan code for a virtual key (required by emulators like LDPlayer)."""
+    return int(_user32.MapVirtualKeyW(int(vk), MAPVK_VK_TO_VSC))
+
+
+def is_running_as_admin() -> bool:
+    """Return True if the current process has Administrator privileges."""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, OSError):
+        return False
+
+
 def _send_inputs(*inputs: INPUT) -> None:
     arr = (INPUT * len(inputs))(*inputs)
     _user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
@@ -220,36 +239,60 @@ def click_at(x: int, y: int) -> None:
     time.sleep(0.05)
     down = INPUT(type=INPUT_MOUSE)
     down.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTDOWN, time=0, dwExtraInfo=0)
+    _send_inputs(down)
+    time.sleep(0.03)
     up = INPUT(type=INPUT_MOUSE)
     up.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP, time=0, dwExtraInfo=0)
-    _send_inputs(down, up)
+    _send_inputs(up)
 
 
-def send_vk(vk: int) -> None:
-    """Press and release a virtual key."""
+def send_vk(vk: int, hold: float = 0.025) -> None:
+    """Press and release a virtual key with its hardware scan code."""
+    scan = _map_vk_to_scan(vk)
     down = INPUT(type=INPUT_KEYBOARD)
-    down.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    down.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=0, time=0, dwExtraInfo=0)
+    _send_inputs(down)
+    if hold > 0:
+        time.sleep(hold)
     up = INPUT(type=INPUT_KEYBOARD)
-    up.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
-    _send_inputs(down, up)
+    up.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+    _send_inputs(up)
 
 
 def send_hotkey_ctrl(vk_char: int) -> None:
-    """Press Ctrl+<key> and release both keys."""
+    """Press Ctrl+<key> with hardware scan codes and timed holds for emulators."""
+    ctrl_scan = _map_vk_to_scan(VK_CONTROL)
+    key_scan = _map_vk_to_scan(vk_char)
+
     ctrl_down = INPUT(type=INPUT_KEYBOARD)
-    ctrl_down.ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    ctrl_down.ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=ctrl_scan, dwFlags=0, time=0, dwExtraInfo=0)
     key_down = INPUT(type=INPUT_KEYBOARD)
-    key_down.ki = KEYBDINPUT(wVk=vk_char, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+    key_down.ki = KEYBDINPUT(wVk=vk_char, wScan=key_scan, dwFlags=0, time=0, dwExtraInfo=0)
     key_up = INPUT(type=INPUT_KEYBOARD)
-    key_up.ki = KEYBDINPUT(wVk=vk_char, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+    key_up.ki = KEYBDINPUT(
+        wVk=vk_char, wScan=key_scan, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
+    )
     ctrl_up = INPUT(type=INPUT_KEYBOARD)
-    ctrl_up.ki = KEYBDINPUT(wVk=VK_CONTROL, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
-    _send_inputs(ctrl_down, key_down, key_up, ctrl_up)
+    ctrl_up.ki = KEYBDINPUT(
+        wVk=VK_CONTROL, wScan=ctrl_scan, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0
+    )
+
+    _send_inputs(ctrl_down)
+    time.sleep(0.04)
+    _send_inputs(key_down)
+    time.sleep(0.04)
+    _send_inputs(key_up)
+    time.sleep(0.04)
+    _send_inputs(ctrl_up)
 
 
 def type_unicode_text(text: str) -> None:
-    """Type text character by character using KEYEVENTF_UNICODE."""
+    """Type ASCII digits/letters via hardware VK scan codes (emulator-safe), Unicode fallback otherwise."""
     for ch in text:
+        if ("0" <= ch <= "9") or ("A" <= ch.upper() <= "Z"):
+            send_vk(ord(ch.upper()), hold=0.02)
+            time.sleep(0.025)
+            continue
         code = ord(ch)
         down = INPUT(type=INPUT_KEYBOARD)
         down.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
@@ -262,7 +305,7 @@ def type_unicode_text(text: str) -> None:
             dwExtraInfo=0,
         )
         _send_inputs(down, up)
-        time.sleep(0.015)
+        time.sleep(0.02)
 
 
 def paste_phone_and_check(
@@ -274,18 +317,24 @@ def paste_phone_and_check(
     """Click the phone input field, select all, paste (or type) phone, and optionally click."""
     if use_typing:
         click_at(phone_pos[0], phone_pos[1])
-        time.sleep(0.15)
+        time.sleep(0.20)
         send_hotkey_ctrl(VK_A)
         time.sleep(0.06)
         send_vk(VK_BACK)
-        time.sleep(0.06)
+        time.sleep(0.04)
+        send_vk(VK_END)
+        for _ in range(12):
+            send_vk(VK_BACK, hold=0.015)
+            time.sleep(0.015)
+        time.sleep(0.05)
         type_unicode_text(phone)
     else:
         set_clipboard_text(phone)
+        time.sleep(0.12)
         click_at(phone_pos[0], phone_pos[1])
-        time.sleep(0.15)
+        time.sleep(0.20)
         send_hotkey_ctrl(VK_A)
-        time.sleep(0.08)
+        time.sleep(0.12)
         send_hotkey_ctrl(VK_V)
 
     if check_pos is not None:
