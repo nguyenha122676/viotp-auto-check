@@ -258,6 +258,7 @@ class TestDryRunAndOptionalCheckClick:
         monkeypatch.setattr(desktop_automation, "send_hotkey_ctrl", lambda _vk: None)
         monkeypatch.setattr(desktop_automation, "send_vk", lambda _vk, *_a, **_kw: None)
         monkeypatch.setattr(desktop_automation, "set_clipboard_text", lambda _txt: None)
+        monkeypatch.setattr(desktop_automation, "deactivate_foreground_window", lambda: None)
         monkeypatch.setattr(desktop_automation.time, "sleep", lambda _s: None)
 
         desktop_automation.paste_phone_and_check("0900000001", (100, 200), check_pos=None)
@@ -292,6 +293,9 @@ class TestDryRunAndOptionalCheckClick:
             desktop_automation, "set_clipboard_text", lambda txt: events.append(("clip", txt))
         )
         monkeypatch.setattr(
+            desktop_automation, "deactivate_foreground_window", lambda: events.append(("deact",))
+        )
+        monkeypatch.setattr(
             desktop_automation, "click_at", lambda x, y: events.append(("click", x, y))
         )
         monkeypatch.setattr(
@@ -310,6 +314,7 @@ class TestDryRunAndOptionalCheckClick:
         )
         assert events == [
             ("clip", "0900000001"),
+            ("deact",),
             ("click", 100, 200),
             ("ctrl", desktop_automation.VK_A),
             ("ctrl", desktop_automation.VK_V),
@@ -439,3 +444,6 @@ class TestLDPlayerInputCompatibility:
 
     def test_is_running_as_admin_returns_bool(self) -> None:
         assert isinstance(desktop_automation.is_running_as_admin(), bool)
+
+    def test_deactivate_foreground_window_exists_and_safe(self) -> None:
+        desktop_automation.deactivate_foreground_window()

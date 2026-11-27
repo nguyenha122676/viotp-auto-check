@@ -125,6 +125,24 @@ _user32.SetClipboardData.restype = wintypes.HANDLE
 _user32.CloseClipboard.argtypes = []
 _user32.CloseClipboard.restype = wintypes.BOOL
 
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HWND
+
+_user32.GetShellWindow.argtypes = []
+_user32.GetShellWindow.restype = wintypes.HWND
+
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+_user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+_user32.AttachThreadInput.restype = wintypes.BOOL
+
+_kernel32.GetCurrentThreadId.argtypes = []
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
 _kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 _kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
 
@@ -226,6 +244,27 @@ def is_running_as_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except (AttributeError, OSError):
         return False
+
+
+def deactivate_foreground_window() -> None:
+    """Briefly focus the desktop shell window so emulators (LDPlayer) re-sync clipboard on click."""
+    try:
+        shell_hwnd = _user32.GetShellWindow()
+        fg_hwnd = _user32.GetForegroundWindow()
+        if not shell_hwnd or not fg_hwnd or fg_hwnd == shell_hwnd:
+            return
+        cur_tid = _kernel32.GetCurrentThreadId()
+        fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None)
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            _user32.SetForegroundWindow(shell_hwnd)
+        finally:
+            if attached:
+                _user32.AttachThreadInput(cur_tid, fg_tid, False)
+    except (AttributeError, OSError):
+        pass
 
 
 def _send_inputs(*inputs: INPUT) -> None:
@@ -330,9 +369,10 @@ def paste_phone_and_check(
         type_unicode_text(phone)
     else:
         set_clipboard_text(phone)
-        time.sleep(0.12)
+        deactivate_foreground_window()
+        time.sleep(0.10)
         click_at(phone_pos[0], phone_pos[1])
-        time.sleep(0.20)
+        time.sleep(0.25)
         send_hotkey_ctrl(VK_A)
         time.sleep(0.12)
         send_hotkey_ctrl(VK_V)
