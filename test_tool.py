@@ -563,3 +563,76 @@ class TestAdbAutomation:
         res = detector.detect(canvas, threshold=0.78)
         assert res.is_invalid is True
         assert res.score >= 0.78
+
+
+class TestMultiApiRotation:
+    def test_parse_api_tokens_multiline_dedup_and_ignores_comments(self) -> None:
+        raw = "tok1\n\n  tok2  \n# note\ntok1\ntok3\n"
+        assert app_main.parse_api_tokens(raw) == ["tok1", "tok2", "tok3"]
+
+    def test_save_and_load_multiple_env_tokens(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.delenv("VIOTP_API_TOKEN", raising=False)
+        monkeypatch.delenv("VIOTP_API_TOKENS", raising=False)
+        env_file = tmp_path / ".env"
+        env_file.write_text("# header\nOTHER_KEY=1\n", encoding="utf-8")
+
+        app_main.save_env_tokens(["tok1", "tok2", "tok3"], env_file)
+        text = env_file.read_text(encoding="utf-8")
+        assert "# header" in text
+        assert "OTHER_KEY=1" in text
+        assert app_main.load_env_tokens(env_file) == ["tok1", "tok2", "tok3"]
+        assert app_main.load_env_token(env_file) == "tok1"
+
+    def test_token_pool_rotates_on_insufficient_balance_and_cycles_around(self) -> None:
+        from viotp_client import TokenPool
+
+        now = 100.0
+        pool = TokenPool(["tokA", "tokB", "tokC"], clock=lambda: now)
+
+        slot, wait_s, _ = pool.current_or_next_ready()
+        assert slot is not None and slot.index == 1 and slot.token == "tokA"
+        assert wait_s == 0.0
+
+        # #1 runs out of balance -> immediately switch to #2
+        pool.mark_cooldown(slot, 420.0, "Hết tiền")
+        slot2, wait_s2, _ = pool.current_or_next_ready()
+        assert slot2 is not None and slot2.index == 2 and slot2.token == "tokB"
+        assert wait_s2 == 0.0
+
+        # +60s, #2 runs out of balance -> immediately switch to #3
+        now += 60.0
+        pool.mark_cooldown(slot2, 420.0, "Hết tiền")
+        slot3, wait_s3, _ = pool.current_or_next_ready()
+        assert slot3 is not None and slot3.index == 3 and slot3.token == "tokC"
+        assert wait_s3 == 0.0
+
+        # +60s, #3 runs out of balance -> all 3 on cooldown; earliest is #1 (300s left)
+        now += 60.0
+        pool.mark_cooldown(slot3, 420.0, "Hết tiền")
+        slot_none, wait_all, earliest = pool.current_or_next_ready()
+        assert slot_none is None
+        assert wait_all == pytest.approx(300.0)
+        assert earliest is not None and earliest.index == 1
+
+        # +300s -> #1 becomes ready again (cycles around)
+        now += 300.0
+        slot_back, wait_back, _ = pool.current_or_next_ready()
+        assert slot_back is not None and slot_back.index == 1 and wait_back == 0.0
+
+    def test_token_pool_disables_invalid_token_and_stops_when_all_disabled(self) -> None:
+        from viotp_client import TokenPool
+
+        pool = TokenPool(["bad1", "bad2"])
+        s1, _, _ = pool.current_or_next_ready()
+        assert s1 is not None and s1.index == 1
+        pool.mark_disabled(s1, "invalid_token")
+
+        s2, wait_s, _ = pool.current_or_next_ready()
+        assert s2 is not None and s2.index == 2 and wait_s == 0.0
+        pool.mark_disabled(s2, "api_disabled")
+
+        s_end, wait_end, earliest = pool.current_or_next_ready()
+        assert s_end is None
+        assert wait_end == -1.0
+        assert earliest is None
+        assert pool.active_count() == 0

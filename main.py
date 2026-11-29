@@ -39,7 +39,7 @@ from desktop_automation import (
     play_found_alert,
     set_clipboard_text,
 )
-from viotp_client import ViOTPClient, ViOTPError, format_phone_with_zero
+from viotp_client import TokenPool, ViOTPClient, ViOTPError, format_phone_with_zero
 
 APP_DIR = Path(__file__).resolve().parent
 ENV_PATH = APP_DIR / ".env"
@@ -110,43 +110,92 @@ def evaluate_test_phones(
 
 
 
-def load_env_token(env_path: Path = ENV_PATH) -> str:
-    """Load VIOTP_API_TOKEN from .env file first, falling back to process env."""
+def parse_api_tokens(raw: str) -> list[str]:
+    """Parse newline/comma/semicolon-separated API tokens, ignoring comments and duplicates."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for part in re.split(r"[,;]+", line):
+            tok = part.strip()
+            if tok and tok not in seen:
+                seen.add(tok)
+                tokens.append(tok)
+    return tokens
+
+
+def _strip_env_quotes(val: str) -> str:
+    cleaned = val.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def load_env_tokens(env_path: Path = ENV_PATH) -> list[str]:
+    """Load one or more ViOTP API tokens from .env (VIOTP_API_TOKENS / VIOTP_API_TOKEN) or os.environ."""
+    env_map: dict[str, str] = {}
     if env_path.exists():
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, val = line.split("=", 1)
-            if key.strip() == "VIOTP_API_TOKEN":
-                cleaned = val.strip()
-                if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
-                    cleaned = cleaned[1:-1].strip()
-                if cleaned:
-                    return cleaned
-    return os.environ.get("VIOTP_API_TOKEN", "").strip()
+            env_map[key.strip()] = _strip_env_quotes(val)
+
+    for key in ("VIOTP_API_TOKENS", "VIOTP_API_TOKEN"):
+        if env_map.get(key):
+            return parse_api_tokens(env_map[key])
+    for key in ("VIOTP_API_TOKENS", "VIOTP_API_TOKEN"):
+        os_val = os.environ.get(key, "").strip()
+        if os_val:
+            return parse_api_tokens(os_val)
+    return []
 
 
-def save_env_token(token: str, env_path: Path = ENV_PATH) -> None:
-    """Persist VIOTP_API_TOKEN into .env while preserving comments and other keys."""
-    clean_token = token.strip()
+def load_env_token(env_path: Path = ENV_PATH) -> str:
+    """Load primary VIOTP_API_TOKEN from .env file first, falling back to process env."""
+    tokens = load_env_tokens(env_path)
+    return tokens[0] if tokens else ""
+
+
+def _upsert_env_keys(updates: dict[str, str], env_path: Path) -> None:
     lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
     updated: list[str] = []
-    replaced = False
+    seen_keys: set[str] = set()
     for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped.startswith("#") and "=" in stripped:
             key, _ = stripped.split("=", 1)
-            if key.strip() == "VIOTP_API_TOKEN":
-                updated.append(f"VIOTP_API_TOKEN={clean_token}")
-                replaced = True
+            k = key.strip()
+            if k in updates:
+                updated.append(f"{k}={updates[k]}")
+                seen_keys.add(k)
                 continue
         updated.append(raw_line)
-    if not replaced:
-        if not updated:
-            updated.append("# ViOTP API Token (32 ky tu)")
-        updated.append(f"VIOTP_API_TOKEN={clean_token}")
+    if not updated:
+        updated.append("# ViOTP API Token (32 ky tu)")
+    for k, v in updates.items():
+        if k not in seen_keys:
+            updated.append(f"{k}={v}")
     env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+
+def save_env_token(token: str, env_path: Path = ENV_PATH) -> None:
+    """Persist single VIOTP_API_TOKEN into .env while preserving comments and other keys."""
+    _upsert_env_keys({"VIOTP_API_TOKEN": token.strip()}, env_path)
+
+
+def save_env_tokens(tokens: list[str], env_path: Path = ENV_PATH) -> None:
+    """Persist multiple ViOTP API tokens into .env (VIOTP_API_TOKEN & VIOTP_API_TOKENS)."""
+    cleaned = parse_api_tokens("\n".join(tokens))
+    primary = cleaned[0] if cleaned else ""
+    joined = ",".join(cleaned)
+    _upsert_env_keys(
+        {"VIOTP_API_TOKEN": primary, "VIOTP_API_TOKENS": joined},
+        env_path,
+    )
 
 class ScreenPickerOverlay(tk.Toplevel):
     """Full virtual-screen translucent overlay for picking a point or dragging an ROI."""
@@ -356,9 +405,9 @@ class App(tk.Tk):
         self._worker_thread: threading.Thread | None = None
         self._services: list[dict] = []
         self._adb_devices: list[AdbDevice] = []
-        self._token_visible = False
         self._attempts = 0
         self._last_valid_rental_id: int | None = None
+        self._last_valid_token: str = ""
         self._active_coord_mode = "desktop"
         self._desktop_coords: dict = {
             "phone_x": "0",
@@ -389,7 +438,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_vars(self) -> None:
-        self.var_token = tk.StringVar()
+        self.var_token_count = tk.StringVar(value="0 API")
         self.var_service_display = tk.StringVar()
         self.var_service_id = tk.StringVar(value="1")
         self.var_carriers = tk.StringVar()
@@ -435,20 +484,27 @@ class App(tk.Tk):
         f_api.pack(fill="x", **pad)
         f_api.columnconfigure(1, weight=1)
 
-        ttk.Label(f_api, text="API Token:").grid(row=0, column=0, sticky="w", padx=4, pady=3)
+        ttk.Label(f_api, text="API Token\n(mỗi dòng 1 key):").grid(
+            row=0, column=0, sticky="nw", padx=4, pady=3
+        )
         tok_frame = ttk.Frame(f_api)
         tok_frame.grid(row=0, column=1, columnspan=3, sticky="ew", padx=4, pady=3)
         tok_frame.columnconfigure(0, weight=1)
-        self.entry_token = ttk.Entry(tok_frame, textvariable=self.var_token, show="*")
-        self.entry_token.grid(row=0, column=0, sticky="ew")
-        self.btn_toggle_tok = ttk.Button(
-            tok_frame, text="Hiện", width=6, command=self._toggle_token_visibility
+        self.txt_tokens = scrolledtext.ScrolledText(
+            tok_frame, height=3, font=("Consolas", 9), wrap="none"
         )
-        self.btn_toggle_tok.grid(row=0, column=1, padx=(4, 0))
+        self.txt_tokens.grid(row=0, column=0, sticky="ew")
+        self.txt_tokens.bind("<KeyRelease>", lambda _e: self._update_token_count())
+
+        tok_right = ttk.Frame(tok_frame)
+        tok_right.grid(row=0, column=1, padx=(6, 0), sticky="n")
         self.btn_load_services = ttk.Button(
-            tok_frame, text="Tải dịch vụ & Số dư", command=self._on_load_services
+            tok_right, text="Tải dịch vụ & Số dư", command=self._on_load_services
         )
-        self.btn_load_services.grid(row=0, column=2, padx=(6, 0))
+        self.btn_load_services.pack(fill="x")
+        ttk.Label(tok_right, textvariable=self.var_token_count, font=("Segoe UI", 8)).pack(
+            pady=(4, 0)
+        )
 
         ttk.Label(f_api, text="Dịch vụ:").grid(row=1, column=0, sticky="w", padx=4, pady=3)
         self.combo_service = ttk.Combobox(
@@ -746,10 +802,18 @@ class App(tk.Tk):
 
         self.after(0, _append)
 
-    def _toggle_token_visibility(self) -> None:
-        self._token_visible = not self._token_visible
-        self.entry_token.configure(show="" if self._token_visible else "*")
-        self.btn_toggle_tok.configure(text="Ẩn" if self._token_visible else "Hiện")
+    def _get_tokens_from_ui(self) -> list[str]:
+        return parse_api_tokens(self.txt_tokens.get("1.0", "end"))
+
+    def _set_tokens_in_ui(self, tokens: list[str]) -> None:
+        self.txt_tokens.delete("1.0", "end")
+        if tokens:
+            self.txt_tokens.insert("1.0", "\n".join(tokens))
+        self._update_token_count()
+
+    def _update_token_count(self) -> None:
+        count = len(self._get_tokens_from_ui())
+        self.var_token_count.set(f"{count} API")
 
     def _active_template_path(self) -> Path:
         if self.var_mode.get() == "adb" and ADB_TEMPLATE_PATH.exists():
@@ -891,7 +955,7 @@ class App(tk.Tk):
         return [item.strip() for item in raw.split(",") if item.strip()]
 
     def _load_config(self) -> None:
-        self.var_token.set(load_env_token())
+        self._set_tokens_in_ui(load_env_tokens())
         if not CONFIG_PATH.exists():
             return
         try:
@@ -947,7 +1011,7 @@ class App(tk.Tk):
         self.var_test_phones.set(str(cfg.get("test_phones", DEFAULT_TEST_PHONES)))
 
     def _save_config(self) -> None:
-        save_env_token(self.var_token.get().strip())
+        save_env_tokens(self._get_tokens_from_ui())
         self._sync_coords_to_store(self.var_mode.get())
         cfg = {
             "mode": self.var_mode.get(),
@@ -1015,58 +1079,75 @@ class App(tk.Tk):
 
     # --- Actions ---
     def _on_load_services(self) -> None:
-        token = self.var_token.get().strip()
-        if not token:
-            messagebox.showwarning("Thiếu Token", "Vui lòng nhập API Token ViOTP.")
+        tokens = self._get_tokens_from_ui()
+        if not tokens:
+            messagebox.showwarning("Thiếu Token", "Vui lòng nhập ít nhất 1 API Token ViOTP.")
             return
         self.btn_load_services.configure(state="disabled")
-        self._log("Đang tải danh sách dịch vụ và số dư từ ViOTP...")
+        self._log(f"Đang tải danh sách dịch vụ và kiểm tra số dư cho {len(tokens)} API...")
 
         def _task() -> None:
-            try:
-                client = ViOTPClient(token)
-                balance = client.get_balance()
-                services = sorted(
-                    client.get_services(), key=lambda s: str(s.get("name", "")).lower()
-                )
+            total_balance = 0
+            ok_count = 0
+            services: list[dict] | None = None
+            last_err = ""
 
-                def _apply() -> None:
-                    self._services = services
-                    items = [
-                        f"{s['id']} - {s['name']} ({int(s['price']):,}đ)" for s in services
-                    ]
-                    self.combo_service["values"] = items
-                    cur_id = self.var_service_id.get().strip()
-                    matched = next(
-                        (
-                            f"{s['id']} - {s['name']} ({int(s['price']):,}đ)"
-                            for s in services
-                            if str(s["id"]) == cur_id
-                        ),
-                        None,
-                    )
-                    if matched:
-                        self.var_service_display.set(matched)
-                    elif items:
-                        self.var_service_display.set(items[0])
-                        self.var_service_id.set(str(services[0]["id"]))
-                    self.var_balance.set(f"Số dư: {balance:,}đ")
-                    self.btn_load_services.configure(state="normal")
-                    self._save_config()
-                    self._log(
-                        f"Đã tải {len(services)} dịch vụ. Số dư hiện tại: {balance:,}đ"
-                    )
+            for idx, tok in enumerate(tokens, start=1):
+                masked = f"#{idx} ({tok[:4]}...{tok[-4:]})" if len(tok) >= 10 else f"#{idx}"
+                try:
+                    client = ViOTPClient(tok)
+                    bal = client.get_balance()
+                    total_balance += bal
+                    ok_count += 1
+                    self._log(f"  API {masked}: dư {bal:,}đ")
+                    if services is None:
+                        services = sorted(
+                            client.get_services(), key=lambda s: str(s.get("name", "")).lower()
+                        )
+                except Exception as exc:
+                    last_err = str(exc)
+                    self._log(f"  API {masked} lỗi: {last_err}")
 
-                self.after(0, _apply)
-            except Exception as exc:
-                err_msg = str(exc)
-
+            if ok_count == 0 or services is None:
                 def _fail() -> None:
                     self.btn_load_services.configure(state="normal")
-                    self._log(f"Lỗi tải dịch vụ: {err_msg}")
-                    messagebox.showerror("Lỗi ViOTP", err_msg)
+                    messagebox.showerror("Lỗi ViOTP", last_err or "Không kết nối được API nào.")
 
                 self.after(0, _fail)
+                return
+
+            loaded_services = services
+
+            def _apply() -> None:
+                self._services = loaded_services
+                items = [
+                    f"{s['id']} - {s['name']} ({int(s['price']):,}đ)" for s in loaded_services
+                ]
+                self.combo_service["values"] = items
+                cur_id = self.var_service_id.get().strip()
+                matched = next(
+                    (
+                        f"{s['id']} - {s['name']} ({int(s['price']):,}đ)"
+                        for s in loaded_services
+                        if str(s["id"]) == cur_id
+                    ),
+                    None,
+                )
+                if matched:
+                    self.var_service_display.set(matched)
+                elif items:
+                    self.var_service_display.set(items[0])
+                    self.var_service_id.set(str(loaded_services[0]["id"]))
+                self.var_balance.set(
+                    f"Số dư: {total_balance:,}đ ({ok_count}/{len(tokens)} API)"
+                )
+                self.btn_load_services.configure(state="normal")
+                self._save_config()
+                self._log(
+                    f"Đã tải {len(loaded_services)} dịch vụ. Tổng số dư ({ok_count}/{len(tokens)} API): {total_balance:,}đ"
+                )
+
+            self.after(0, _apply)
 
         threading.Thread(target=_task, daemon=True).start()
 
@@ -1334,7 +1415,8 @@ class App(tk.Tk):
             self._log(f"Đã copy SĐT {phone} vào clipboard.")
 
     def _check_valid_otp(self) -> None:
-        token = self.var_token.get().strip()
+        tokens = self._get_tokens_from_ui()
+        token = self._last_valid_token or (tokens[0] if tokens else "")
         if not token or self._last_valid_rental_id is None:
             messagebox.showinfo("Thông báo", "Chưa có lượt thuê hợp lệ nào để kiểm tra OTP.")
             return
@@ -1429,6 +1511,7 @@ class App(tk.Tk):
         self.var_valid_phone.set("--")
         self.var_valid_id.set("--")
         self._last_valid_rental_id = None
+        self._last_valid_token = ""
         status_text = (
             RUNNING_STATUS_ADB_TEXT if self.var_mode.get() == "adb" else RUNNING_STATUS_TEXT
         )
@@ -1441,9 +1524,9 @@ class App(tk.Tk):
         if self._worker_thread and self._worker_thread.is_alive():
             return
 
-        token = self.var_token.get().strip()
-        if not token:
-            messagebox.showwarning("Thiếu Token", "Vui lòng nhập API Token ViOTP.")
+        tokens = self._get_tokens_from_ui()
+        if not tokens:
+            messagebox.showwarning("Thiếu Token", "Vui lòng nhập ít nhất 1 API Token ViOTP.")
             return
 
         try:
@@ -1458,7 +1541,7 @@ class App(tk.Tk):
 
         params.update(
             {
-                "token": token,
+                "tokens": tokens,
                 "service_id": service_id,
                 "carriers": self._parse_csv_list(self.var_carriers.get()),
                 "include_prefixes": self._parse_csv_list(self.var_include_prefixes.get()),
@@ -1658,30 +1741,60 @@ class App(tk.Tk):
             self._finish_worker(final_status)
 
     def _worker_loop(self, params: dict) -> None:
-        client = ViOTPClient(params["token"])
+        pool = TokenPool(params["tokens"])
+        clients = {tok: ViOTPClient(tok) for tok in params["tokens"]}
         detector = BannerDetector(params["template_path"])
         is_adb = params["mode"] == "adb"
         running_text = RUNNING_STATUS_ADB_TEXT if is_adb else RUNNING_STATUS_TEXT
-        last_rent_ts = 0.0
         final_status = "Đã dừng"
 
-        self._log(f"Bắt đầu vòng lặp thuê số & kiểm tra ({'ADB ngầm' if is_adb else 'Desktop'})...")
+        self._log(
+            f"Bắt đầu vòng lặp thuê số & kiểm tra ({'ADB ngầm' if is_adb else 'Desktop'}, {len(params['tokens'])} API xoay vòng)..."
+        )
         try:
             while not self._stop_event.is_set():
                 if is_stop_key_pressed() or (not is_adb and is_failsafe_corner()):
                     self._log("Phát hiện tín hiệu dừng khẩn cấp.")
                     break
 
-                elapsed = time.monotonic() - last_rent_ts
+                slot, pool_wait, earliest = pool.current_or_next_ready()
+                if slot is None:
+                    if pool_wait < 0:
+                        final_status = "Lỗi: tất cả API không hợp lệ"
+                        self._log("Không còn API token hợp lệ nào hoạt động -> Dừng tool.")
+                        self.after(
+                            0,
+                            lambda: messagebox.showerror(
+                                "Lỗi ViOTP", "Tất cả API Token đều không hợp lệ hoặc bị khóa API."
+                            ),
+                        )
+                        break
+
+                    reason = earliest.cooldown_reason if earliest else "chờ"
+                    slot_label = earliest.masked if earliest else ""
+                    self._log(
+                        f"Tất cả {pool.active_count()} API đang chờ ({reason}). Đợi {pool_wait:.0f}s tới lượt {slot_label}..."
+                    )
+                    if not self._sleep_interruptible(
+                        pool_wait,
+                        status_prefix=f"Chờ API xoay vòng ({reason})",
+                        check_failsafe=not is_adb,
+                        running_text=running_text,
+                    ):
+                        break
+                    continue
+
+                elapsed = time.monotonic() - slot.last_rent_ts
                 remaining = params["min_rent_interval"] - elapsed
-                if remaining > 0 and last_rent_ts > 0:
+                if remaining > 0 and slot.last_rent_ts > 0:
                     if not self._sleep_interruptible(
                         remaining, check_failsafe=not is_adb, running_text=running_text
                     ):
                         break
 
+                client = clients[slot.token]
                 try:
-                    last_rent_ts = time.monotonic()
+                    slot.last_rent_ts = time.monotonic()
                     rental = client.rent_number(
                         service_id=params["service_id"],
                         carriers=params["carriers"],
@@ -1689,13 +1802,35 @@ class App(tk.Tk):
                         exclude_prefixes=params["exclude_prefixes"],
                     )
                 except ViOTPError as err:
-                    action, wait_s, msg = decide_rent_error_action(
-                        err,
-                        waiting_limit_sleep=params["waiting_limit_sleep"],
-                        low_balance_sleep=params["low_balance_sleep"],
-                    )
-                    self._log(msg)
-                    if action == "stop":
+                    if err.code == "insufficient_balance":
+                        wait_s = params["low_balance_sleep"]
+                        pool.mark_cooldown(slot, wait_s, "hết tiền")
+                        self._log(
+                            f"[API {slot.masked}] Hết tiền ({err.detail}). Tạm nghỉ {wait_s / 60:.1f}p -> xoay sang API tiếp theo."
+                        )
+                        continue
+                    if err.code == "waiting_limit":
+                        wait_s = params["waiting_limit_sleep"]
+                        pool.mark_cooldown(slot, wait_s, "waiting_limit")
+                        self._log(
+                            f"[API {slot.masked}] Chạm waiting_limit -> nghỉ {wait_s:.0f}s, xoay sang API tiếp theo."
+                        )
+                        continue
+                    if err.code == "too_many_requests":
+                        wait_s = max(err.retry_after or 5.0, 5.0)
+                        pool.mark_cooldown(slot, wait_s, "rate limit")
+                        self._log(
+                            f"[API {slot.masked}] Rate limit -> nghỉ {wait_s:.1f}s, xoay sang API tiếp theo."
+                        )
+                        continue
+                    if err.code in ("invalid_token", "api_disabled"):
+                        pool.mark_disabled(slot, err.code)
+                        self._log(
+                            f"[API {slot.masked}] Vô hiệu hóa [{err.code}]: {err.detail} (còn {pool.active_count()} API)."
+                        )
+                        continue
+                    if err.code in FATAL_ERROR_CODES:
+                        self._log(f"LỖI DỪNG TOOL [{err.code}]: {err.detail}")
                         final_status = f"Lỗi: {err.code}"
                         self.after(
                             0,
@@ -1705,21 +1840,16 @@ class App(tk.Tk):
                         )
                         break
 
-                    countdown_prefix = None
-                    if err.code == "insufficient_balance":
-                        countdown_prefix = "Hết tiền - chờ hoàn tiền"
-                    elif err.code == "waiting_limit":
-                        countdown_prefix = "Chờ waiting_limit"
+                    self._log(
+                        f"[API {slot.masked}] Lỗi tạm thời [{err.code}]: {err.detail}. Thử lại sau 5s..."
+                    )
                     if not self._sleep_interruptible(
-                        wait_s,
-                        status_prefix=countdown_prefix,
-                        check_failsafe=not is_adb,
-                        running_text=running_text,
+                        5.0, check_failsafe=not is_adb, running_text=running_text
                     ):
                         break
                     continue
                 except requests.RequestException as exc:
-                    self._log(f"Lỗi mạng: {exc}. Thử lại sau 5s...")
+                    self._log(f"[API {slot.masked}] Lỗi mạng: {exc}. Thử lại sau 5s...")
                     if not self._sleep_interruptible(
                         5.0, check_failsafe=not is_adb, running_text=running_text
                     ):
@@ -1733,12 +1863,14 @@ class App(tk.Tk):
 
                 self.after(
                     0,
-                    lambda b=balance, a=self._attempts: (
-                        self.var_balance.set(f"Số dư: {b:,}đ"),
+                    lambda idx=slot.index, b=balance, a=self._attempts: (
+                        self.var_balance.set(f"Số dư API #{idx}: {b:,}đ"),
                         self.var_attempts.set(f"Đã thử: {a}"),
                     ),
                 )
-                self._log(f"Lần #{self._attempts}: Đã thuê {phone} (ID={rental_id}, dư {balance:,}đ)")
+                self._log(
+                    f"Lần #{self._attempts} [API #{slot.index}]: Đã thuê {phone} (ID={rental_id}, dư {balance:,}đ)"
+                )
 
                 res = self._paste_and_detect(phone, params, detector)
                 if res is None:
@@ -1746,7 +1878,12 @@ class App(tk.Tk):
 
                 if res.is_invalid:
                     self._append_history(
-                        rental_id, phone, balance, res.score, "INVALID", f"scale={res.scale:.2f}"
+                        rental_id,
+                        phone,
+                        balance,
+                        res.score,
+                        "INVALID",
+                        f"api=#{slot.index};scale={res.scale:.2f}",
                     )
                     self._log(
                         f"  -> KHÔNG HỢP LỆ (score={res.score:.3f}, scale={res.scale:.2f}) -> thuê tiếp"
@@ -1755,14 +1892,20 @@ class App(tk.Tk):
 
                 # Valid number found!
                 self._append_history(
-                    rental_id, phone, balance, res.score, "VALID", f"scale={res.scale:.2f}"
+                    rental_id,
+                    phone,
+                    balance,
+                    res.score,
+                    "VALID",
+                    f"api=#{slot.index};scale={res.scale:.2f}",
                 )
                 self._last_valid_rental_id = rental_id
+                self._last_valid_token = slot.token
                 self._log(
-                    f">>> TÌM THẤY SỐ HỢP LỆ: {phone} (ID={rental_id}, score={res.score:.3f}) <<<"
+                    f">>> TÌM THẤY SỐ HỢP LỆ [API #{slot.index}]: {phone} (ID={rental_id}, score={res.score:.3f}) <<<"
                 )
                 final_status = f"Tìm thấy: {phone}"
-                self._notify_found_valid(phone, rental_id, res.score)
+                self._notify_found_valid(phone, f"{rental_id} (API #{slot.index})", res.score)
                 break
         except Exception as exc:
             self._log(f"Lỗi không mong muốn: {exc}")

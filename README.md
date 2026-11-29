@@ -6,7 +6,7 @@ Tool tự động thuê số điện thoại từ **ViOTP API v1**, dán vào c�
 
 ## Tính năng chính
 
-* **Tự động thuê số ViOTP v1:** Chọn dịch vụ, lọc nhà mạng (`VIETTEL`, `VINAPHONE`, `MOBIFONE`, ...) và đầu số lấy / đầu số loại trừ.
+* **Tự động thuê số ViOTP v1 & Xoay vòng nhiều API:** Dán 1 hoặc nhiều API Token (mỗi dòng 1 key) trong khung; nếu một API hết tiền, chạm `waiting_limit` hoặc rate limit, tool tự động xoay sang API tiếp theo theo vòng tròn (chỉ khi tất cả các API đều hết tiền mới tạm nghỉ đếm ngược chờ hoàn tiền). Chọn dịch vụ, lọc nhà mạng (`VIETTEL`, `VINAPHONE`, `MOBIFONE`, ...) và đầu số lấy / đầu số loại trừ.
 * **Thao tác trực tiếp trên màn hình Windows:** Tự click ô nhập SĐT, nhấn `Ctrl+A` → `Ctrl+V` (hoặc gõ từng phím đối với giả lập không nhận paste), luôn chuẩn hóa SĐT Việt Nam có số `0` ở đầu (`09xxxxxxxx`).
 * **Nhận diện banner lỗi thông minh:** Dùng so mẫu màu đa tỉ lệ OpenCV (`BannerDetector`), tự mở rộng vùng quét ROI thêm `40px` về 4 phía để tránh bị cắt hụt viền khung thông báo.
 * **Tự dừng & báo khi gặp số hợp lệ:** Không thấy banner báo lỗi → dừng vòng lặp, tự động copy SĐT vào clipboard, phát âm báo và hiện popup kèm `Rental ID`. Hỗ trợ nút **Kiểm tra OTP** ngay trên giao diện nếu cần lấy mã.
@@ -45,11 +45,13 @@ Tool tự động thuê số điện thoại từ **ViOTP API v1**, dán vào c�
 
 3. **Điền API Token ViOTP:**
    * Đăng nhập tại [viotp.net/tai-lieu-api](https://viotp.net/tai-lieu-api) để lấy **API Token (32 ký tự)** *(tài khoản cần được cấp quyền dùng API)*.
-   * Mở file **`.env`** bằng Notepad và điền token vào dòng:
+   * Mở file **`.env`** bằng Notepad và điền token (hoặc nhiều token cách nhau dấu phẩy) vào dòng:
      ```env
      VIOTP_API_TOKEN=nhap_token_32_ky_tu_cua_ban_vao_day
+     # Hoặc dùng nhiều API xoay vòng:
+     # VIOTP_API_TOKENS=token1,token2,token3
      ```
-   * *(Hoặc bạn cũng có thể dán trực tiếp Token vào ô **API Token** trên giao diện tool — tool sẽ tự lưu vào `.env`).*
+   * *(Hoặc bạn cũng có thể dán trực tiếp nhiều Token vào khung **API Token (mỗi dòng 1 key)** trên giao diện tool — tool sẽ tự lưu vào `.env`).*
 
 ---
 

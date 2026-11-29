@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+import time
+from typing import Any, Callable
 import requests
 
 
@@ -148,3 +150,72 @@ class ViOTPClient:
     def get_rental(self, rental_id: int) -> dict[str, Any]:
         """Get status and OTP details for a rental."""
         return self._request("GET", f"/v1/rentals/{int(rental_id)}")
+
+
+@dataclass
+class TokenSlot:
+    """State of a single ViOTP API token inside a rotating pool."""
+
+    index: int
+    token: str
+    cooldown_until: float = 0.0
+    cooldown_reason: str = ""
+    disabled: bool = False
+    last_rent_ts: float = 0.0
+
+    @property
+    def masked(self) -> str:
+        if len(self.token) >= 10:
+            return f"#{self.index} ({self.token[:4]}...{self.token[-4:]})"
+        return f"#{self.index}"
+
+
+class TokenPool:
+    """Round-robin pool of ViOTP API tokens with per-token cooldown and disable support."""
+
+    def __init__(
+        self,
+        tokens: list[str],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        cleaned = [t.strip() for t in tokens if t and t.strip()]
+        if not cleaned:
+            raise ValueError("TokenPool requires at least one token")
+        self._slots = [TokenSlot(index=i + 1, token=tok) for i, tok in enumerate(cleaned)]
+        self._cursor = 0
+        self._clock = clock
+
+    def active_count(self) -> int:
+        """Return number of non-disabled tokens in the pool."""
+        return sum(1 for s in self._slots if not s.disabled)
+
+    def current_or_next_ready(self) -> tuple[TokenSlot | None, float, TokenSlot | None]:
+        """Return (ready_slot, 0.0, None) or (None, wait_seconds, earliest_slot), or (None, -1.0, None) if all disabled."""
+        active = [s for s in self._slots if not s.disabled]
+        if not active:
+            return (None, -1.0, None)
+
+        now = self._clock()
+        n = len(self._slots)
+        for offset in range(n):
+            idx = (self._cursor + offset) % n
+            slot = self._slots[idx]
+            if not slot.disabled and slot.cooldown_until <= now:
+                self._cursor = idx
+                return (slot, 0.0, None)
+
+        earliest = min(active, key=lambda s: s.cooldown_until)
+        wait_s = max(0.0, earliest.cooldown_until - now)
+        return (None, wait_s, earliest)
+
+    def mark_cooldown(self, slot: TokenSlot, seconds: float, reason: str = "") -> None:
+        """Put `slot` on cooldown and advance the cursor to the next token."""
+        slot.cooldown_until = self._clock() + max(0.0, float(seconds))
+        slot.cooldown_reason = reason
+        self._cursor = (self._slots.index(slot) + 1) % len(self._slots)
+
+    def mark_disabled(self, slot: TokenSlot, reason: str = "") -> None:
+        """Permanently disable `slot` for this run and advance cursor to next token."""
+        slot.disabled = True
+        slot.cooldown_reason = reason
+        self._cursor = (self._slots.index(slot) + 1) % len(self._slots)
